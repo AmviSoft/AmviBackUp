@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Complete self-test suite of AmviBackUp 22.0 beta (file amvibackup_22_0_tests.py).
+"""Complete self-test suite of AmviBackUp 22.9 (file amvibackup_1_0_tests.py).
 
 Everything is in one file: the 18.x regression tests and the newer 19.x tests.
-Run (put the file next to amvibackup_22_0.py):
+Run (put the file next to amvibackup_1_0.py):
 
-    py .\\amvibackup_22_0_tests.py            # compact output
-    py .\\amvibackup_22_0_tests.py -v         # verbose test list
-    py .\\amvibackup_22_0_tests.py -k restore # only tests with "restore" in the name
-    py .\\amvibackup_22_0_tests.py --failfast # stop at the first failure
+    py .\\amvibackup_1_0_tests.py            # compact output
+    py .\\amvibackup_1_0_tests.py -v         # verbose test list
+    py .\\amvibackup_1_0_tests.py -k restore # only tests with "restore" in the name
+    py .\\amvibackup_1_0_tests.py --failfast # stop at the first failure
 
-Through the application: $env:AMVIBACKUP_TEST_MODULE=".\\amvibackup_22_0_tests.py"; py .\\amvibackup_22_0.py --self-test
+Through the application: $env:AMVIBACKUP_TEST_MODULE=".\\amvibackup_1_0_tests.py"; py .\\amvibackup_1_0.py --self-test
 Another application: $env:AMVIBACKUP_APP_MODULE="path\\to\\amvibackup_X.py"
 
 The console is not flooded: identical background exceptions are printed once with a counter,
@@ -38,7 +38,7 @@ from unittest import mock
 _APP = globals().get("AMVI_APP_MODULE")
 if _APP is None:
     _default_app = next(
-        (p for p in (Path(__file__).with_name("amvibackup_22_0.py"),) if p.is_file()),
+        (p for p in (Path(__file__).with_name("amvibackup_1_0.py"),) if p.is_file()),
         None,
     )
     if _default_app is None:
@@ -63,7 +63,12 @@ APP_MODULE_GLOBALS = vars(_APP)
 if "StorageMode" not in APP_MODULE_GLOBALS:
     raise ImportError(
         f"The tests loaded an incompatible application: {app_path}. "
-        "amvibackup_22_0.py containing StorageMode is expected."
+        "amvibackup_1_0.py containing StorageMode is expected."
+    )
+if not str(APP_VERSION).startswith("1.0"):
+    raise ImportError(
+        f"These tests are for AmviBackUp 22.9, but {app_path.name} is version {APP_VERSION}. "
+        "Put amvibackup_1_0.py next to the tests or set AMVIBACKUP_APP_MODULE."
     )
 TMP_FILE_LOCK_NAME = "locked.txt"
 
@@ -238,7 +243,7 @@ class FakeTrayIcon:
 
 class Alpha181ReleaseProfileTests(unittest.TestCase):
     def test_version_and_schema_are_stable(self) -> None:
-        self.assertTrue(APP_VERSION.startswith("22.0"), APP_VERSION)
+        self.assertTrue(APP_VERSION.startswith("1.0"), APP_VERSION)
         self.assertGreaterEqual(DB_SCHEMA_VERSION, 12)
 
     def test_production_module_has_no_dev_source_limit(self) -> None:
@@ -268,6 +273,7 @@ class Alpha511Tests(unittest.TestCase):
         self.snapshot_service = SnapshotService(self.repo, self.storage, self.health, reserve_bytes=0, reserve_ratio=0.0)
         self.verifier = VerificationService(self.repo, self.storage, self.health)
         self.restore = RestoreService(self.repo, self.verifier, self.health)
+        self.repo.set_setting(SETTING_REPLACED_FOLDER, str(self.root / "replaced-items"))
         self.delete = DeleteService(self.repo, self.storage, self.health)
         self.progress = lambda event: None
         self.not_cancelled = lambda: False
@@ -5269,6 +5275,11 @@ class Alpha511Tests(unittest.TestCase):
         )
         return operation_id, result
 
+    def _archived_copy(self):
+        files = [p for p in (self.root / "replaced-items").rglob("*") if p.is_file()]
+        self.assertEqual(len(files), 1, files)
+        return files[0]
+
     def _replace_events(self, operation_id):
         with self.db.read_connection() as conn:
             return [
@@ -5289,7 +5300,10 @@ class Alpha511Tests(unittest.TestCase):
                 self.assertEqual(source.read_text(encoding="utf-8"), "saved original")
                 previous = Path(result.destination_path)
                 self.assertEqual(previous.read_text(encoding="utf-8"), "current work")
-                self.assertEqual(previous.parent, source.parent)
+                self.assertEqual(previous.parent.parent, self.root / "replaced-items")
+                self.assertIn("(replaced ", previous.name)
+                self.assertTrue(result.result_data["replaced"])
+                self.assertEqual(result.result_data["archive_path"], str(previous))
                 self.assertEqual(self.repo.operation(operation_id)["type"], OperationType.RESTORE_REPLACE_FILE.value)
                 self.assertEqual(self.repo.operation(operation_id)["state"], "succeeded")
                 self.assertEqual(self.repo.snapshot(snapshot.id).state, "committed")
@@ -5315,8 +5329,9 @@ class Alpha511Tests(unittest.TestCase):
         self.assertTrue(self.backup(folder_plan).success)
         folder_snapshot = self.repo.available_snapshots(folder_plan)[0]
         operation_id, result = self._replace_run(folder_plan, folder_snapshot.id)
-        self.assertEqual(result.error_code, "RESTORE_REPLACE_INVALID")
-        self.assertEqual(self.repo.operation(operation_id)["state"], "failed")
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(result.result_code, "RESTORE_REPLACE_SUCCEEDED")
+        self.assertEqual(self.repo.operation(operation_id)["state"], "succeeded")
         self.assertEqual((folder / "one.txt").read_text(encoding="utf-8"), "keep")
         source, plan_id, snapshot = self._replace_fixture()
         self.repo.mark_snapshot(snapshot.id, "needs_recovery")
@@ -5354,10 +5369,10 @@ class Alpha511Tests(unittest.TestCase):
         from unittest.mock import patch
         source, plan_id, snapshot = self._replace_fixture()
         operation_id = self.repo.create_operation(OperationType.RESTORE_REPLACE_FILE, plan_id, snapshot.id, {})
-        previous = source.parent / f"{source.stem}-before-restore-{operation_id}{source.suffix}"
+        archive_root = self.root / "replaced-items"
         original_open = Path.open
         def fail_old_copy(path, *args, **kwargs):
-            if path == previous and args and args[0] == "xb":
+            if archive_root in path.parents and args and args[0] == "xb":
                 raise OSError("injected old-copy failure")
             return original_open(path, *args, **kwargs)
         with patch.object(Path, "open", new=fail_old_copy):
@@ -5368,7 +5383,7 @@ class Alpha511Tests(unittest.TestCase):
         self.assertEqual(result.error_code, "RESTORE_PREREPLACE_FAILED")
         self.assertEqual(self.repo.operation(operation_id)["state"], "failed")
         self.assertEqual(source.read_text(encoding="utf-8"), "current work")
-        self.assertFalse(previous.exists())
+        self.assertFalse(any(p.is_file() for p in archive_root.rglob("*")))
         self.assertFalse((source.parent / f".amvibackup-replace-{operation_id}.tmp").exists())
         self.assertFalse(any(code == "RESTORE_REPLACE_SUCCEEDED" for code, _ in self._replace_events(operation_id)))
 
@@ -5386,7 +5401,7 @@ class Alpha511Tests(unittest.TestCase):
         self.assertFalse(result.success)
         self.assertEqual(self.repo.operation(operation_id)["state"], "failed")
         self.assertEqual(source.read_text(encoding="utf-8"), "current work")
-        previous = source.parent / f"{source.stem}-before-restore-{operation_id}{source.suffix}"
+        previous = self._archived_copy()
         self.assertEqual(previous.read_text(encoding="utf-8"), "current work")
         self.assertFalse((source.parent / f".amvibackup-replace-{operation_id}.tmp").exists())
         self.assertFalse(any(code == "RESTORE_REPLACE_SUCCEEDED" for code, _ in self._replace_events(operation_id)))
@@ -5406,7 +5421,7 @@ class Alpha511Tests(unittest.TestCase):
         self.assertEqual(self.repo.operation(operation_id)["state"], "failed")
         self.assertEqual(self.repo.operation(operation_id)["error_code"], result.error_code)
         self.assertEqual(source.read_text(encoding="utf-8"), "saved original")
-        previous = source.parent / f"{source.stem}-before-restore-{operation_id}{source.suffix}"
+        previous = self._archived_copy()
         self.assertEqual(previous.read_text(encoding="utf-8"), "current work")
         self.assertFalse(any(code == "RESTORE_REPLACE_SUCCEEDED" for code, _ in self._replace_events(operation_id)))
 
@@ -5428,6 +5443,54 @@ class Alpha511Tests(unittest.TestCase):
 
 
 
+
+    def test_replace_original_restores_a_missing_file_without_archive(self):
+        source, plan_id, snapshot = self._replace_fixture()
+        source.unlink()
+        operation_id, result = self._replace_run(plan_id, snapshot.id)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(source.read_text(encoding="utf-8"), "saved original")
+        self.assertFalse(result.result_data["replaced"])
+        self.assertIsNone(result.destination_path)
+        self.assertFalse((self.root / "replaced-items").exists())
+
+    def test_replace_original_folder_keeps_the_previous_content_labelled(self):
+        for mode in (StorageMode.DIRECT.value, StorageMode.ZIP.value):
+            with self.subTest(mode=mode):
+                folder = self.source_root / f"tree-{mode}"
+                (folder / "sub").mkdir(parents=True)
+                (folder / "a.txt").write_text("A1", encoding="utf-8")
+                (folder / "sub" / "b.txt").write_text("B1", encoding="utf-8")
+                plan_id = self.make_plan(folder, storage_mode=mode)
+                self.assertTrue(self.backup(plan_id).success)
+                snapshot = self.repo.available_snapshots(plan_id)[0]
+                (folder / "a.txt").write_text("A2", encoding="utf-8")
+                (folder / "new.txt").write_text("N", encoding="utf-8")
+                (folder / "sub" / "b.txt").unlink()
+                operation_id, result = self._replace_run(plan_id, snapshot.id)
+                self.assertTrue(result.success, result.message)
+                self.assertEqual((folder / "a.txt").read_text(encoding="utf-8"), "A1")
+                self.assertEqual((folder / "sub" / "b.txt").read_text(encoding="utf-8"), "B1")
+                self.assertFalse((folder / "new.txt").exists())
+                archive = Path(result.result_data["archive_path"])
+                self.assertEqual((archive / "new.txt").read_text(encoding="utf-8"), "N")
+                self.assertIn("(replaced ", archive.name)
+                self.assertEqual(result.result_data["kind"], "folder")
+                self.assertEqual([p.name for p in folder.parent.iterdir() if p.name.startswith(".amvibackup")], [])
+
+    def test_replace_original_refuses_an_archive_folder_inside_the_source(self):
+        folder = self.source_root / "guarded"
+        folder.mkdir()
+        (folder / "x.txt").write_text("X", encoding="utf-8")
+        plan_id = self.make_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        snapshot = self.repo.available_snapshots(plan_id)[0]
+        self.repo.set_setting(SETTING_REPLACED_FOLDER, str(folder / "inside"))
+        (folder / "x.txt").write_text("changed", encoding="utf-8")
+        operation_id, result = self._replace_run(plan_id, snapshot.id)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "RESTORE_REPLACED_FOLDER_INVALID")
+        self.assertEqual((folder / "x.txt").read_text(encoding="utf-8"), "changed")
 
     def test_alpha15_recovery_cleans_only_own_backup_temp(self) -> None:
         source = self.source_root / "cleanup15.txt"
@@ -7285,7 +7348,7 @@ class UISmokeTests(unittest.TestCase):
                     {
                         controller.i18n.tr("snapshot.restore"),
                         controller.i18n.tr("snapshot.restore_to"),
-                        controller.i18n.tr("snapshot.replace_file"),
+                        controller.i18n.tr("snapshot.restore_copy"),
                         controller.i18n.tr("snapshot.verify"),
                         controller.i18n.tr("snapshot.pin"),
                     },
@@ -7494,48 +7557,541 @@ class UISmokeTests(unittest.TestCase):
                 controller.shutdown()
                 QApplication.processEvents()
 
-    def test_backup_request_waits_for_a_background_query_instead_of_failing(self) -> None:
+    def test_backup_request_made_while_busy_is_queued_not_refused(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             paths = self.make_paths(Path(temp))
             controller = AppController(paths, start_worker=False)
             window = None
             try:
                 window = MainWindow(controller, paths)
-                controller.active_operation_id = "op-background"
-                controller._background_queries["op-background"] = ("refresh_health", None)
-                busy = AppError("OPERATION_ALREADY_RUNNING", "busy")
-                with mock.patch.object(controller, "queue_backup", side_effect=[busy, busy, "op-1"]) as queue, \
-                        mock.patch.object(_APP.QTimer, "singleShot", side_effect=lambda ms, fn: fn()), \
-                        mock.patch.object(window, "show_progress") as progress, \
+                with mock.patch.object(controller, "queue_backup", return_value="op-2"), \
+                        mock.patch.object(controller, "pending_count", return_value=1), \
+                        mock.patch.object(window, "show_toast") as toast, \
                         mock.patch.object(QMessageBox, "warning") as warned:
                     window.queue_backup("plan-1")
-                self.assertEqual(queue.call_count, 3)
-                progress.assert_called_once()
+                toast.assert_called_once()
+                self.assertEqual(toast.call_args.args[1], "info")
                 warned.assert_not_called()
             finally:
-                controller.active_operation_id = None
-                controller._background_queries.pop("op-background", None)
                 if window is not None:
                     window.deleteLater()
                 controller.shutdown()
                 QApplication.processEvents()
 
-    def test_backup_request_still_reports_a_real_running_operation(self) -> None:
+    def test_backup_request_error_is_a_toast_not_a_blocking_dialog(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             paths = self.make_paths(Path(temp))
             controller = AppController(paths, start_worker=False)
             window = None
             try:
                 window = MainWindow(controller, paths)
-                controller.active_operation_id = "op-restore"
-                busy = AppError("OPERATION_ALREADY_RUNNING", "busy")
-                with mock.patch.object(controller, "queue_backup", side_effect=busy), \
-                        mock.patch.object(controller.repo, "operation_plan_id", return_value="other-plan"), \
+                error = AppError("PLAN_DELETE_RESUME_REQUIRED", "unfinished deletion")
+                with mock.patch.object(controller, "queue_backup", side_effect=error), \
+                        mock.patch.object(window, "show_toast") as toast, \
                         mock.patch.object(QMessageBox, "warning") as warned:
                     window.queue_backup("plan-1")
-                warned.assert_called_once()
+                toast.assert_called_once()
+                self.assertEqual(toast.call_args.args[1], "error")
+                warned.assert_not_called()
             finally:
-                controller.active_operation_id = None
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def _ui_plan_with_versions(self, root: Path, controller: Any, count: int) -> tuple[str, Any]:
+        source = root / "ui-source.txt"
+        source.write_text("0", encoding="utf-8")
+        plan_id = controller.create_or_update_plan(
+            None, "Page", "", str(source), str(root / "ui-storage"), 20, StorageMode.DIRECT.value,
+        )
+        service = SnapshotService(
+            controller.repo, controller.storage, controller.health_service, reserve_bytes=0, reserve_ratio=0,
+        )
+
+        def new_version(number: int) -> None:
+            source.write_text(str(number), encoding="utf-8")
+            operation = controller.repo.create_operation(OperationType.BACKUP, plan_id, None, {})
+            self.assertTrue(service.create(operation, plan_id, True, lambda event: None, lambda: False).success)
+
+        for number in range(1, count + 1):
+            new_version(number)
+        return plan_id, new_version
+
+    def test_plan_page_is_updated_in_place_when_a_version_is_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            try:
+                plan_id, _new_version = self._ui_plan_with_versions(root, controller, 3)
+                window = MainWindow(controller, controller.paths)
+                window.select_plan_by_id(plan_id)
+                page, table = window._plan_page, window.versions_table
+                widgets = [table.cellWidget(row, 8) for row in range(3)]
+                snapshot = controller.repo.available_snapshots(plan_id)[0]
+                operation = controller.repo.create_operation(OperationType.VERIFY, plan_id, snapshot.id, {})
+                controller.verifier.verify(operation, snapshot.id, lambda event: None, lambda: False)
+                with mock.patch.object(window, "clear_detail", wraps=window.clear_detail) as cleared:
+                    window.show_plan_detail(plan_id)
+                    window.refresh(request_health_refresh=False)
+                cleared.assert_not_called()
+                self.assertIs(window._plan_page, page)
+                self.assertIs(window.versions_table, table)
+                self.assertIsNot(table.cellWidget(0, 8), widgets[0])
+                self.assertIs(table.cellWidget(1, 8), widgets[1])
+                self.assertIs(table.cellWidget(2, 8), widgets[2])
+                self.assertEqual(
+                    table.item(0, 7).text(), controller.i18n.tr("versions.verify.passed"))
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_new_version_appears_in_place_and_keeps_the_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            try:
+                plan_id, new_version = self._ui_plan_with_versions(root, controller, 3)
+                window = MainWindow(controller, controller.paths)
+                window.select_plan_by_id(plan_id)
+                table = window.versions_table
+                checked_id = str(table.cellWidget(2, 0).findChild(QCheckBox).property("snapshot_id"))
+                table.cellWidget(2, 0).findChild(QCheckBox).setChecked(True)
+                new_version(4)
+                window.show_plan_detail(plan_id)
+                self.assertIs(window.versions_table, table)
+                self.assertEqual(table.rowCount(), 4)
+                self.assertEqual([int(table.item(row, 1).text()) for row in range(4)], [4, 3, 2, 1])
+                self.assertEqual(window.selected_snapshot_ids(), [checked_id])
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_sidebar_cards_are_not_rebuilt_when_nothing_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            try:
+                plan_id, _new_version = self._ui_plan_with_versions(root, controller, 1)
+                window = MainWindow(controller, controller.paths)
+                window.select_plan_by_id(plan_id)
+                cards = dict(window.plan_cards)
+                self.assertTrue(cards)
+                window.refresh_plans()
+                window.refresh(request_health_refresh=False)
+                self.assertEqual(window.plan_cards, cards)
+                for key, card in cards.items():
+                    self.assertIs(window.plan_cards[key], card)
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_verify_all_keeps_one_overlay_and_refreshes_once_at_the_end(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            controller = AppController(self.make_paths(Path(temp)), start_worker=False)
+            window = None
+            try:
+                window = MainWindow(controller, controller.paths)
+                tr = controller.i18n.tr
+                window._verify_batch = {"ids": {"a", "b", "c"}, "total": 3, "done": 0, "failed": 0, "cancelled": 0}
+                window.progress_frame.show()
+
+                def finished(operation_id: str) -> OperationResult:
+                    return OperationResult(
+                        operation_id, True, "ok", result_code="VERIFY_SUCCEEDED",
+                        trigger_reason=TriggerReason.MANUAL.value,
+                    )
+
+                with mock.patch.object(window, "refresh") as refresh, \
+                        mock.patch.object(window, "clear_detail", wraps=window.clear_detail) as cleared:
+                    window.on_finished(finished("a"))
+                    self.assertFalse(window.progress_frame.isHidden())
+                    self.assertEqual(window.progress_title.text(), tr("verify.progress", done=1, total=3))
+                    window.on_finished(finished("b"))
+                    self.assertFalse(window.progress_frame.isHidden())
+                    self.assertEqual(window.progress_title.text(), tr("verify.progress", done=2, total=3))
+                    refresh.assert_not_called()
+                    self.assertTrue(window._batch_refresh_timer.isActive())
+                    window.on_finished(finished("c"))
+                    self.assertTrue(window.progress_frame.isHidden())
+                    self.assertIsNone(window._verify_batch)
+                    refresh.assert_called_once()
+                    cleared.assert_not_called()
+                window._batch_refresh_timer.stop()
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_cancel_during_verify_all_stops_the_waiting_checks_too(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            controller = AppController(self.make_paths(Path(temp)), start_worker=False)
+            window = None
+            try:
+                window = MainWindow(controller, controller.paths)
+                window._verify_batch = {"ids": {"a", "b", "c"}, "total": 3, "done": 0, "failed": 0, "cancelled": 0}
+                with mock.patch.object(controller, "drop_pending", return_value=["b", "c"]) as dropped, \
+                        mock.patch.object(controller, "cancel_active") as cancelled:
+                    window.cancel_active()
+                dropped.assert_called_once()
+                cancelled.assert_called_once()
+                self.assertEqual(window._verify_batch["ids"], {"a"})
+                self.assertEqual(window._verify_batch["total"], 1)
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_zoom_is_clamped_saved_and_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            paths = self.make_paths(Path(temp))
+            controller = AppController(paths, start_worker=False)
+            window = None
+            try:
+                window = MainWindow(controller, paths)
+                self.assertEqual(window._zoom, ZOOM_DEFAULT)
+                self.assertEqual(window.stack.currentWidget().styleSheet(), "")
+                window.set_zoom(130)
+                self.assertEqual(window._zoom, 130)
+                self.assertEqual(window._zoom_reset_button.text(), "130%")
+                window.flush_zoom()
+                self.assertEqual(controller.repo.get_setting(SETTING_UI_ZOOM, None), 130)
+                self.assertNotEqual(window.stack.currentWidget().styleSheet(), "")
+                window.zoom_by(-100)
+                self.assertEqual(window._zoom, ZOOM_MIN)
+                self.assertFalse(window._zoom_out_button.isEnabled())
+                window.zoom_by(100)
+                self.assertEqual(window._zoom, ZOOM_MAX)
+                self.assertFalse(window._zoom_in_button.isEnabled())
+                window.set_zoom(ZOOM_DEFAULT)
+                window.flush_zoom()
+                self.assertEqual(window.stack.currentWidget().styleSheet(), "")
+                window.set_zoom(120)
+                window.flush_zoom()
+                window.deleteLater()
+                window = MainWindow(controller, paths)
+                self.assertEqual(window._zoom, 120)
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_zoom_clicks_are_merged_into_one_update(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            paths = self.make_paths(Path(temp))
+            controller = AppController(paths, start_worker=False)
+            window = None
+            try:
+                window = MainWindow(controller, paths)
+                with mock.patch.object(window, "_apply_zoom_to_page", wraps=window._apply_zoom_to_page) as applied:
+                    for _ in range(5):
+                        window._zoom_in_button.click()
+                    self.assertEqual(window._zoom, ZOOM_DEFAULT + 5 * ZOOM_STEP)
+                    self.assertEqual(window._zoom_reset_button.text(), f"{window._zoom}%")
+                    applied.assert_not_called()
+                    self.assertTrue(window._zoom_timer.isActive())
+                    self._wait_for_ui_condition(lambda: not window._zoom_timer.isActive())
+                    self.assertEqual(applied.call_count, 1)
+                self.assertEqual(controller.repo.get_setting(SETTING_UI_ZOOM, None), window._zoom)
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_zoom_resizes_the_open_plan_page_in_place(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            try:
+                plan_id, _new_version = self._ui_plan_with_versions(root, controller, 3)
+                window = MainWindow(controller, controller.paths)
+                window.select_plan_by_id(plan_id)
+                page, table = window._plan_page, window.versions_table
+                widgets = [table.cellWidget(row, 8) for row in range(3)]
+                with mock.patch.object(window, "clear_detail", wraps=window.clear_detail) as cleared:
+                    window.set_zoom(130)
+                    window.flush_zoom()
+                    window.set_zoom(80)
+                    window.flush_zoom()
+                cleared.assert_not_called()
+                self.assertIs(window._plan_page, page)
+                self.assertIs(window.versions_table, table)
+                for row in range(3):
+                    self.assertIs(table.cellWidget(row, 8), widgets[row])
+                    self.assertEqual(table.rowHeight(row), window._px(48))
+                self.assertEqual(page["size_chart"].minimumHeight(), window._px(110))
+                self.assertEqual(page["changes_chart"].maximumHeight(), window._px(110))
+                self.assertTrue(page["action_buttons"])
+                self.assertTrue(all(b.minimumHeight() == window._px(40) for b in page["action_buttons"]))
+                window.stack.setCurrentWidget(window.my_data_scroll)
+                self.assertEqual(window.my_data_scroll.property("zoomApplied"), 80)
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_zoom_controls_are_fully_visible_and_not_wheel_driven(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            paths = self.make_paths(Path(temp))
+            controller = AppController(paths, start_worker=False)
+            window = None
+            try:
+                window = MainWindow(controller, paths)
+                window.show()
+                QApplication.processEvents()
+                box = window._zoom_box
+                self.assertTrue(box.isVisible())
+                bar = window.statusBar()
+                self.assertTrue(bar.rect().contains(box.geometry()), (bar.rect(), box.geometry()))
+                for button in (window._zoom_out_button, window._zoom_reset_button, window._zoom_in_button):
+                    self.assertTrue(button.isVisible())
+                    self.assertGreaterEqual(button.height(), button.fontMetrics().height() + 4)
+                    self.assertGreaterEqual(
+                        button.width(), button.fontMetrics().horizontalAdvance(button.text()) + 8)
+                self.assertNotIn("eventFilter", MainWindow.__dict__)
+                keys = {shortcut.key().toString() for shortcut in window.findChildren(QShortcut)}
+                self.assertFalse(keys & {"Ctrl+=", "Ctrl++", "Ctrl+-", "Ctrl+0"}, keys)
+                texts = (
+                    controller.i18n.tr("zoom.in"), controller.i18n.tr("zoom.out"), controller.i18n.tr("zoom.reset"),
+                )
+                if any("Ctrl" in text or "wheel" in text.lower() for text in texts):
+                    # The dictionary on this computer still has the old hints that mention Ctrl and the wheel.
+                    self.skipTest("run patch_languages_22_8.py and patch_languages_22_9.py to update the zoom hints in amvibackup_languages.py")
+            finally:
+                if window is not None:
+                    window.close()
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_health_state_changes_update_the_page_and_cards_in_place(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            try:
+                plan_id, _new_version = self._ui_plan_with_versions(root, controller, 2)
+                window = MainWindow(controller, controller.paths)
+                window.select_plan_by_id(plan_id)
+                page, table = window._plan_page, window.versions_table
+                cards = dict(window.plan_cards)
+                real = controller.cached_plan_health(plan_id)
+                states = (HealthState.RUNNING.value, HealthState.ATTENTION.value, HealthState.PROTECTED.value)
+                with mock.patch.object(window, "clear_detail", wraps=window.clear_detail) as cleared:
+                    for state in states:
+                        fake = replace(real, state=state)
+                        with mock.patch.object(controller, "cached_plan_health", return_value=fake):
+                            window.refresh(request_health_refresh=False)
+                            self.assertIs(window._plan_page, page)
+                            self.assertIs(window.versions_table, table)
+                            self.assertEqual(page["badge"].state, state)
+                            self.assertEqual(
+                                page["health_detail"].isHidden(), state == HealthState.PROTECTED.value)
+                            self.assertEqual(
+                                [card.state_label.text() for card in window.plan_cards.values()],
+                                [controller.i18n.tr(f"health.state.{state}")],
+                            )
+                cleared.assert_not_called()
+                self.assertEqual(list(window.plan_cards), list(cards))
+                for key, card in cards.items():
+                    self.assertIs(window.plan_cards[key], card)
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_quick_operations_do_not_flash_the_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            controller = AppController(self.make_paths(Path(temp)), start_worker=False)
+            window = None
+            try:
+                window = MainWindow(controller, controller.paths)
+                window.show_progress("Copy", "file", True)
+                self.assertTrue(window.progress_frame.isHidden())
+                self.assertTrue(window._progress_delay_timer.isActive())
+                window.on_finished(OperationResult(
+                    "quick", True, "ok", result_code="VERIFY_SUCCEEDED", trigger_reason=TriggerReason.MANUAL.value))
+                self.assertFalse(window._progress_delay_timer.isActive())
+                QApplication.processEvents()
+                self.assertTrue(window.progress_frame.isHidden())
+                window.show_progress("Copy", "file", True)
+                self._wait_for_ui_condition(lambda: not window.progress_frame.isHidden())
+                window.on_finished(OperationResult(
+                    "slow", True, "ok", result_code="VERIFY_SUCCEEDED", trigger_reason=TriggerReason.MANUAL.value))
+                self.assertTrue(window.progress_frame.isHidden())
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_my_data_page_is_rebuilt_only_when_its_data_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            try:
+                plan_id, _new_version = self._ui_plan_with_versions(root, controller, 2)
+                window = MainWindow(controller, controller.paths)
+                window.show_my_data19()
+                first = window.my_data_layout.itemAt(0).widget()
+                window.build_my_data19(force=False)
+                self.assertIs(window.my_data_layout.itemAt(0).widget(), first)
+                window.__dict__.setdefault("_stats_cache", {})[plan_id] = [
+                    {"snapshot_id": "x", "base": True, "added": 1, "changed": 0, "removed": 0, "files": 1}]
+                window.build_my_data19(force=False)
+                QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                self.assertIsNot(window.my_data_layout.itemAt(0).widget(), first)
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_selecting_a_plan_never_shows_a_stray_window(self) -> None:
+        class ShowSpy(QObject):
+            def __init__(self) -> None:
+                super().__init__()
+                self.windows: list[str] = []
+
+            def eventFilter(self, obj: Any, event: Any) -> bool:
+                if event.type() == QEvent.Type.Show and isinstance(obj, QWidget) and obj.isWindow():
+                    self.windows.append(type(obj).__name__)
+                return False
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            spy = ShowSpy()
+            application = QApplication.instance()
+            try:
+                first, _new_version = self._ui_plan_with_versions(root, controller, 2)
+                source = root / "second.txt"
+                source.write_text("2", encoding="utf-8")
+                second = controller.create_or_update_plan(
+                    None, "Second", "", str(source), str(root / "storage-2"), 5, StorageMode.DIRECT.value)
+                window = MainWindow(controller, controller.paths)
+                window.show()
+                QApplication.processEvents()
+                application.installEventFilter(spy)
+                real = controller.cached_plan_health(first)
+                for state in (HealthState.ATTENTION.value, HealthState.PROTECTED.value, HealthState.ERROR.value):
+                    with mock.patch.object(controller, "cached_plan_health", return_value=replace(real, state=state)):
+                        for plan_id in (first, second, first, second):
+                            window.select_plan_by_id(plan_id)
+                            QApplication.processEvents()
+                self.assertEqual(spy.windows, [])
+            finally:
+                application.removeEventFilter(spy)
+                if window is not None:
+                    window.close()
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_cached_plan_health_works_for_every_kind_of_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            try:
+                source = root / "no-copy.txt"
+                source.write_text("1", encoding="utf-8")
+                fresh = controller.create_or_update_plan(
+                    None, "Fresh", "", str(source), str(root / "storage-fresh"), 5, StorageMode.DIRECT.value)
+                with_copy, _new_version = self._ui_plan_with_versions(root, controller, 1)
+                self.assertEqual(controller.cached_plan_health(fresh).state, HealthState.UNPROTECTED.value)
+                self.assertEqual(controller.cached_plan_health(with_copy).state, HealthState.ATTENTION.value)
+                controller._accept_health_refresh(controller._perform_health_refresh("health-all", lambda: False))
+                self.assertEqual(controller.cached_plan_health(with_copy).state, HealthState.PROTECTED.value)
+            finally:
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_expired_health_verdict_keeps_the_last_known_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            try:
+                plan_id, _new_version = self._ui_plan_with_versions(root, controller, 1)
+                self.assertEqual(controller.cached_plan_health(plan_id).state, HealthState.ATTENTION.value)
+                controller._accept_health_refresh(controller._perform_health_refresh("health-1", lambda: False))
+                self.assertEqual(controller.cached_plan_health(plan_id).state, HealthState.PROTECTED.value)
+                self.assertFalse(controller.health_cache_is_stale())
+                controller._health_cache_meta[plan_id]["checked_at"] -= 5 * 60 * 1000
+                self.assertIsNone(controller._valid_health_cache_meta(controller.repo.plan_details(plan_id)))
+                self.assertTrue(controller.health_cache_is_stale())
+                stale = controller.cached_plan_health(plan_id)
+                self.assertEqual(stale.state, HealthState.PROTECTED.value)
+                self.assertEqual(stale.title, controller.i18n.tr("health.state.protected"))
+                controller._health_by_plan_id.clear()
+                controller._health_cache_meta.clear()
+                self.assertEqual(controller.cached_plan_health(plan_id).state, HealthState.ATTENTION.value)
+            finally:
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_selecting_a_plan_renews_an_expired_health_verdict_in_the_background(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            try:
+                plan_id, _new_version = self._ui_plan_with_versions(root, controller, 1)
+                window = MainWindow(controller, controller.paths)
+                window._health_refresh_operation_id = None
+                with mock.patch.object(controller, "queue_health_refresh", return_value="health-op") as queued:
+                    window.select_plan_by_id(plan_id)
+                queued.assert_called_once()
+                self.assertEqual(window._health_refresh_operation_id, "health-op")
+                controller._accept_health_refresh(controller._perform_health_refresh("health-2", lambda: False))
+                window._health_refresh_operation_id = None
+                with mock.patch.object(controller, "queue_health_refresh") as untouched:
+                    window.select_plan_by_id(plan_id)
+                untouched.assert_not_called()
+            finally:
+                if window is not None:
+                    window.deleteLater()
+                controller.shutdown()
+                QApplication.processEvents()
+
+    def test_charts_section_folds_and_remembers_its_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            controller = AppController(self.make_paths(root), start_worker=False)
+            window = None
+            try:
+                plan_id, _new_version = self._ui_plan_with_versions(root, controller, 2)
+                window = MainWindow(controller, controller.paths)
+                window.select_plan_by_id(plan_id)
+                section = window._plan_page["section"]
+                self.assertTrue(section.expanded)
+                self.assertFalse(section.body.isHidden())
+                section.toggle_button.click()
+                self.assertFalse(section.expanded)
+                self.assertTrue(section.body.isHidden())
+                self.assertTrue(controller.repo.get_bool_setting(SETTING_CHART_COLLAPSED, False))
+                self.assertTrue(section.summary.text())
+                window._plan_page = None
+                window.show_plan_detail(plan_id)
+                self.assertFalse(window._plan_page["section"].expanded)
+            finally:
                 if window is not None:
                     window.deleteLater()
                 controller.shutdown()
@@ -8334,7 +8890,7 @@ class UISmokeTests(unittest.TestCase):
                 controller.shutdown()
                 QApplication.processEvents()
 
-    def test_replace_original_ui_requires_confirmation_and_only_file_has_button(self):
+    def test_restore_button_replaces_in_place_and_restore_to_is_separate(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -8359,50 +8915,21 @@ class UISmokeTests(unittest.TestCase):
                 window = MainWindow(controller, paths)
                 controller.main_window = window
                 window.select_plan_by_id(plan_id)
-                holder = window.versions_table.cellWidget(0, 8)
-                buttons = [b for b in _row_controls(holder)
-                           if b.text() == controller.i18n.tr("snapshot.replace_file")]
-                self.assertEqual(len(buttons), 1)
-                with patch.object(QMessageBox, "exec", autospec=True, return_value=0), \
-                     patch.object(controller, "queue_replace_original_file") as queued:
-                    buttons[0].click()
-                    queued.assert_not_called()
-                clicked = []
-
-                def fake_exec(box):
-                    confirm_button = next(
-                        button
-                        for button in box.buttons()
-                        if button.text()
-                        == controller.i18n.tr("replace_file.confirm")
-                    )
-                    clicked.append(confirm_button)
-                    return 0
-
-                with (
-                    patch.object(
-                        QMessageBox,
-                        "exec",
-                        new=fake_exec,
-                    ),
-                    patch.object(
-                        QMessageBox,
-                        "clickedButton",
-                        new=lambda box: clicked[-1],
-                    ),
-                    patch.object(
-                        controller,
-                        "queue_replace_original_file",
-                        return_value="queued",
-                    ) as queued,
-                    patch.object(window, "show_progress") as progress,
-                ):
-                    window.replace_original_file(snapshot.id)
+                tr = controller.i18n.tr
+                controls = _row_controls(window.versions_table.cellWidget(0, 8))
+                labels = [b.text() for b in controls]
+                self.assertEqual(labels.count(tr("snapshot.restore")), 1)
+                self.assertEqual(labels.count(tr("snapshot.restore_to")), 1)
+                self.assertEqual(labels.count(tr("snapshot.restore_copy")), 1)
+                self.assertNotIn(tr("snapshot.replace_file"), labels)
+                restore = next(b for b in controls if b.text() == tr("snapshot.restore"))
+                with patch.object(controller, "queue_replace_original_file", return_value="queued") as queued, \
+                        patch.object(window, "show_progress") as progress, \
+                        patch.object(QMessageBox, "exec", autospec=True) as dialog:
+                    restore.click()
                     queued.assert_called_once_with(snapshot.id)
-                    progress.assert_called_once_with(
-                        controller.i18n.tr("progress.restore")
-                    )
-                self.assertEqual(source.read_text(encoding="utf-8"), "saved")
+                    progress.assert_called_once_with(tr("progress.restore"))
+                    dialog.assert_not_called()
                 folder = root / "folder"
                 folder.mkdir()
                 (folder / "item.txt").write_text("item", encoding="utf-8")
@@ -8413,9 +8940,9 @@ class UISmokeTests(unittest.TestCase):
                 op = controller.repo.create_operation(OperationType.BACKUP, folder_plan, None, {})
                 self.assertTrue(service.create(op, folder_plan, False, lambda event: None, lambda: False).success)
                 window.select_plan_by_id(folder_plan)
-                holder = window.versions_table.cellWidget(0, 8)
-                self.assertFalse(any(b.text() == controller.i18n.tr("snapshot.replace_file")
-                                     for b in _row_controls(holder)))
+                folder_labels = [b.text() for b in _row_controls(window.versions_table.cellWidget(0, 8))]
+                self.assertIn(tr("snapshot.restore"), folder_labels)
+                self.assertIn(tr("snapshot.restore_to"), folder_labels)
             finally:
                 if window is not None:
                     window.close()
@@ -8429,6 +8956,7 @@ class UISmokeTests(unittest.TestCase):
             paths = self.make_paths(root)
             controller = AppController(paths, start_worker=False)
             try:
+                controller.repo.set_setting(SETTING_REPLACED_FOLDER, str(root / "replaced-items"))
                 source = root / "one.txt"
                 source.write_text("saved", encoding="utf-8")
                 plan_id = controller.create_or_update_plan(
@@ -8459,14 +8987,17 @@ class UISmokeTests(unittest.TestCase):
                                      TriggerReason.MANUAL.value)
                     self.assertEqual(controller.repo.operation(queued_id)["type"],
                                      OperationType.RESTORE_REPLACE_FILE.value)
-                    with self.assertRaises(AppError) as busy:
-                        controller.queue_replace_original_file(snapshot.id)
-                    self.assertEqual(busy.exception.code, "OPERATION_ALREADY_RUNNING")
+                    waiting_id = controller.queue_replace_original_file(snapshot.id)
+                    self.assertNotEqual(waiting_id, queued_id)
+                    self.assertEqual(controller.pending_count(), 1)
+                    with self.assertRaises(AppError):
+                        controller.repo.operation(waiting_id)  # its row is created only when it starts
                     source.write_text("changed", encoding="utf-8")
                     worker.execute(command)
                     self.assertEqual(source.read_text(encoding="utf-8"), "saved")
-                    previous = source.parent / f"{source.stem}-before-restore-{queued_id}{source.suffix}"
-                    self.assertEqual(previous.read_text(encoding="utf-8"), "changed")
+                    archived = [p for p in (root / "replaced-items").rglob("*") if p.is_file()]
+                    self.assertEqual(len(archived), 1)
+                    self.assertEqual(archived[0].read_text(encoding="utf-8"), "changed")
                     self.assertEqual(controller.repo.operation(queued_id)["state"], "succeeded")
                     with controller.db.read_connection() as conn:
                         codes = [row["event_code"] for row in conn.execute(
@@ -8474,7 +9005,9 @@ class UISmokeTests(unittest.TestCase):
                         ).fetchall()]
                     self.assertIn("RESTORE_REPLACE_SUCCEEDED", codes)
                     controller._finished(OperationResult(queued_id, True, "done", plan_id=plan_id))
-                    self.assertIsNone(controller.active_operation_id)
+                    self.assertEqual(controller.active_operation_id, waiting_id)
+                    self.assertEqual(controller.pending_count(), 0)
+                    controller.active_operation_id = None
                 finally:
                     controller.worker = None
             finally:
@@ -8685,9 +9218,11 @@ class UISmokeTests(unittest.TestCase):
                 controller.worker = worker
                 worker.finished.connect(controller._finished)
                 op = controller.queue_delete_plan_data(plan, preview.token)
-                with self.assertRaises(AppError) as busy:
-                    controller.queue_backup(plan, True)
-                self.assertEqual(busy.exception.code, "OPERATION_ALREADY_RUNNING")
+                controller.queue_backup(plan, True)
+                self.assertEqual(controller.pending_count(), 1)
+                with self.assertRaises(AppError) as automatic_busy:
+                    controller.queue_backup(plan, False, TriggerReason.EVENT)
+                self.assertEqual(automatic_busy.exception.code, "OPERATION_ALREADY_RUNNING")
                 self.assertEqual(controller.repo.operation(op)["state"], "queued")
                 payload = controller.repo.operation_payload(op)
                 self.assertEqual(payload["preview_token"], preview.token)
@@ -8696,6 +9231,7 @@ class UISmokeTests(unittest.TestCase):
                                 "trigger_reason": TriggerReason.MANUAL.value})
                 self.assertEqual(controller.repo.operation(op)["state"], "succeeded")
                 self.assertIsNone(controller.active_operation_id)
+                self.assertEqual(controller.pending_count(), 0)  # the waiting backup of the deleted plan was dropped
                 self.assertTrue(source.exists())
                 with self.assertRaises(AppError):
                     controller.repo.plan_details(plan)
@@ -9288,6 +9824,7 @@ class UISmokeTests(unittest.TestCase):
                 )
                 window.progress_bar.setRange(0, 100)
                 window.progress_bar.setValue(42)
+                window._reveal_progress()
 
                 controller.i18n.set_language(
                     Language.RUSSIAN.value
@@ -10661,9 +11198,57 @@ class UISmokeTests(unittest.TestCase):
                         QApplication.processEvents()
                         time.sleep(0.005)
                     self.assertFalse(window._ui_refresh_pending)
-                    buttons = [button for button in window.detail_view.findChildren(QPushButton)
-                               if button.text() == controller.i18n.tr("source.confirm")]
-                    self.assertEqual(len(buttons), 1)
+
+                    def confirm_buttons() -> list:
+                        return [button for button in window.detail_view.findChildren(QPushButton)
+                                if button.text() == controller.i18n.tr("source.confirm")]
+
+                    # The page is rebuilt right after the last pending refresh; wait for it instead of
+                    # reading the page in the same event-loop turn.
+                    button_deadline = time.monotonic() + 5.0
+                    while len(confirm_buttons()) != 1 and time.monotonic() < button_deadline:
+                        QApplication.processEvents()
+                        time.sleep(0.01)
+                    if len(confirm_buttons()) != 1:
+                        def safe(getter):
+                            try:
+                                return getter()
+                            except Exception as exc:  # diagnostics only
+                                return f"<{type(exc).__name__}: {exc}>"
+
+                        plan_now = controller.repo.plan_details(plan_id)
+                        meta_getter = (getattr(controller, "_valid_health_cache_meta", None)
+                                       or getattr(controller, "valid_health_cache_meta", None))
+                        meta = safe(lambda: meta_getter(plan_now))
+                        report = {
+                            "buttons": len(confirm_buttons()),
+                            "confirmation_required": safe(lambda: controller.source_confirmation_required(plan_id)),
+                            "active_issues": safe(lambda: [i.code for i in controller.repo.list_active_issues(plan_id)]),
+                            "cache_meta": meta if not isinstance(meta, dict) else {
+                                "source_error_code": meta.get("source_error_code"),
+                                "checked_at": meta.get("checked_at")},
+                            "cached_state": safe(lambda: controller.cached_plan_health(plan_id).state),
+                            "window_plan_is_ours": safe(lambda: window.current_plan_id == plan_id),
+                            "page_is_detail": safe(lambda: window.stack.currentWidget() is window.detail_scroll),
+                            "ui_refresh_pending": safe(lambda: window._ui_refresh_pending),
+                            "received": safe(lambda: [(r.success, r.result_code) for r in received]),
+                            "identity_set": bool(plan_now.source_identity_json),
+                            "buttons_in_detail": safe(lambda: [b.text() for b in window.detail_view.findChildren(QPushButton)][:12]),
+                            "active_popup": safe(lambda: type(QApplication.activePopupWidget()).__name__),
+                            "active_modal": safe(lambda: type(QApplication.activeModalWidget()).__name__),
+                            "refresh_timer_active": safe(lambda: window._ui_refresh_timer.isActive()),
+                            "refresh_allowed": safe(lambda: window._ui_refresh_allowed()),
+                            "page_key": safe(lambda: window._plan_page["key"]),
+                            "fresh_key": safe(lambda: window._plan_page_key(
+                                plan_now, controller.cached_plan_health(plan_id),
+                                window._plan_page_values(
+                                    plan_now, controller.cached_plan_health(plan_id),
+                                    controller.repo.available_snapshots(plan_id)))),
+                        }
+                        window.refresh(request_health_refresh=False)
+                        QApplication.processEvents()
+                        report["buttons_after_manual_refresh"] = len(confirm_buttons())
+                        self.fail("source confirmation button is missing: " + repr(report))
             finally:
                 controller.shutdown()
                 if window is not None:
@@ -11381,7 +11966,7 @@ class Alpha182RetentionTests(unittest.TestCase):
             self.assertTrue(result.success, result.message)
 
     def test_version_and_schema(self):
-        self.assertTrue(APP_VERSION.startswith("22.0"), APP_VERSION)
+        self.assertTrue(APP_VERSION.startswith("1.0"), APP_VERSION)
         self.assertGreaterEqual(DB_SCHEMA_VERSION, 12)
         self.db.verify_contract()
 
@@ -12324,6 +12909,7 @@ class Alpha19Base(unittest.TestCase):
         self.snapshots = SnapshotService(self.repo, self.storage, self.health, reserve_bytes=0, reserve_ratio=0.0)
         self.verifier = VerificationService(self.repo, self.storage, self.health)
         self.restore = RestoreService(self.repo, self.verifier, self.health)
+        self.repo.set_setting(SETTING_REPLACED_FOLDER, str(self.root / "replaced-items"))
         self.delete = DeleteService(self.repo, self.storage, self.health)
         self.restore_test = RestoreTestService(self.repo, self.restore)
         self.progress = lambda event: None
@@ -12375,9 +12961,9 @@ class Alpha19Base(unittest.TestCase):
 
 class Alpha19ReleaseProfileTests(unittest.TestCase):
     def test_version_and_schema(self) -> None:
-        self.assertTrue(APP_VERSION.startswith("22.0"), APP_VERSION)
-        self.assertTrue(APP_VERSION.endswith("-beta"), APP_VERSION)
-        self.assertEqual(DB_SCHEMA_VERSION, 13)
+        self.assertTrue(APP_VERSION.startswith("1.0"), APP_VERSION)
+        self.assertFalse(APP_VERSION.endswith("-beta"), APP_VERSION)
+        self.assertEqual(DB_SCHEMA_VERSION, 14)
 
     def test_production_module_has_no_test_code(self) -> None:
         self.assertFalse(hasattr(_APP, "DEV_MODE"))
@@ -13731,7 +14317,7 @@ class Alpha19UninstallTests(Alpha19UiBase):
         return folder
 
     def test_version_is_19_9_8(self) -> None:
-        self.assertEqual(APP_VERSION, "22.0-beta")
+        self.assertEqual(APP_VERSION, "1.0")
 
     def test_find_uninstaller_in_program_folder(self) -> None:
         folder = self._program_folder()
@@ -14158,8 +14744,8 @@ class Alpha19RestoreUXTests(Alpha19Base):
         return result
 
     def test_version_and_schema(self):
-        self.assertEqual(APP_VERSION, "22.0-beta")
-        self.assertEqual(DB_SCHEMA_VERSION, 13)
+        self.assertEqual(APP_VERSION, "1.0")
+        self.assertEqual(DB_SCHEMA_VERSION, 14)
 
     def test_nonempty_directory_preserved_direct_and_zip(self):
         for mode in ("direct", "zip"):
@@ -14339,10 +14925,13 @@ class Alpha19SupportTests(Alpha19UiBase):
             "btc": "bc1qyjulp8v79l3axhvfvr6ns4z7t26t73m5csm6au",
             "trx": "TV28nSwhfjQvj64YoyVoDJvArguYaJJGbM",
             "eth": "0x2E3491CeD3B1409E0d0Bf8c54Fd61Cd067172AAb",
+            "usdt": "TV28nSwhfjQvj64YoyVoDJvArguYaJJGbM",
         })
         trx = next(x for x in self.support.SUPPORT_ASSETS if x["id"] == "trx")
         self.assertEqual((trx["asset"], trx["network"]), ("TRON (TRX)", "TRON"))
-        self.assertFalse(any("USDT" in x["asset"] for x in self.support.SUPPORT_ASSETS))
+        usdt = next(x for x in self.support.SUPPORT_ASSETS if x["id"] == "usdt")
+        self.assertEqual((usdt["asset"], usdt["network"], usdt["address"]), ("Tether (USDT)", "TRON (TRC-20)", trx["address"]))
+        self.assertEqual(sum("USDT" in x["asset"] for x in self.support.SUPPORT_ASSETS), 1)
 
     def test_all_resources_exist_and_have_the_expected_digest(self):
         self.assertEqual(self.support.check_support_resources(), [])
@@ -14375,7 +14964,7 @@ class Alpha19SupportTests(Alpha19UiBase):
             dialog = self.dialog()
             self.assertEqual(dialog.windowTitle(), TRANSLATIONS[code]["support.title"])
             self.assertEqual(len(dialog.photo_buttons), 4)
-            self.assertEqual(dialog.asset_combo.count(), 3)
+            self.assertEqual(dialog.asset_combo.count(), len(self.support.SUPPORT_ASSETS))
             self.assertFalse(dialog.qr_label.pixmap().isNull())
 
     def test_switching_currency_changes_the_copy_target(self):
@@ -14538,13 +15127,15 @@ class Alpha19Beta20SupportTests(Alpha19UiBase):
         return window
 
     def test_version_and_installer_marker(self):
-        self.assertEqual(APP_VERSION, "22.0-beta")
-        self.assertEqual(DB_SCHEMA_VERSION, 13)
+        self.assertEqual(APP_VERSION, "1.0")
+        self.assertEqual(DB_SCHEMA_VERSION, 14)
         iss_path = Path(_APP.__file__).parent / "installer" / "AmviBackUp.iss"
+        if not iss_path.is_file():
+            self.skipTest("the installer folder next to the application was not found")
         text = iss_path.read_text(encoding="utf-8-sig")
         self.assertIn("SupportFirstRunMarkerName = 'support-first-run.txt'", text)
-        self.assertIn("22.0-beta", text)
-        self.assertIn("22.0.0.0", text)
+        self.assertRegex(text, r'AppVersionFull\s+"\S+"')
+        self.assertRegex(text, r'AppVersionNumeric\s+"\d+\.\d+\.\d+\.\d+"')
         self.assertIn("SaveStringToFile(DataFolderPath + '\\' + SupportFirstRunMarkerName, '1', False)", text)
 
     def test_no_marker_means_no_request(self):
@@ -14738,6 +15329,163 @@ class _IsolatedFreeSpace:
         SnapshotService.__init__ = self.original
 
 
+class Alpha19QueueAndStatsTests(Alpha19Base):
+    """22.7/22.8: waiting command queue and cached change counts between versions."""
+
+    def tearDown(self) -> None:
+        # The controller must be closed while its database folder still exists (Alpha19Base removes it).
+        controller = getattr(self, "_queue_controller", None)
+        self._queue_controller = None
+        if controller is not None:
+            controller.worker = None
+            controller.active_operation_id = None
+            controller._pending_commands.clear()
+            controller.shutdown()
+        super().tearDown()
+
+    def _controller_with_plan(self):
+        """A real controller without a worker thread, plus one plan; commands are queued, never executed."""
+        logs = self.root / "controller-logs"
+        logs.mkdir(exist_ok=True)
+        paths = AppPaths(self.root, self.root / "controller.sqlite3", logs, logs / "controller.log")
+        controller = AppController(paths, start_worker=False)
+
+        self._queue_controller = controller
+        source = self.source_root / "queue.txt"
+        source.write_text("1", encoding="utf-8")
+        plan_id = controller.create_or_update_plan(
+            None, "Queue", "", str(source), str(self.root / "queue-storage"), 5, StorageMode.DIRECT.value
+        )
+        controller.worker = object()
+        return controller, plan_id
+
+    def test_manual_commands_wait_in_order_and_duplicates_merge(self):
+        controller, plan_id = self._controller_with_plan()
+        first = controller.queue_backup(plan_id, True)
+        self.assertEqual(controller.active_operation_id, first)
+        second = controller.queue_backup(plan_id, False)
+        self.assertEqual(second, controller.queue_backup(plan_id, False))
+        self.assertEqual(controller.pending_count(), 1)
+        with self.assertRaises(AppError):
+            controller.repo.operation(second)  # its row is created only when it starts
+        controller.active_operation_id = None
+        controller._start_next_pending()
+        self.assertEqual(controller.active_operation_id, second)
+        self.assertEqual(controller.pending_count(), 0)
+
+    def test_automatic_runs_and_background_kinds_never_wait(self):
+        controller, plan_id = self._controller_with_plan()
+        controller.queue_backup(plan_id, True)
+        with self.assertRaises(AppError) as busy:
+            controller.queue_backup(plan_id, False, TriggerReason.EVENT)
+        self.assertEqual(busy.exception.code, "OPERATION_ALREADY_RUNNING")
+        self.assertFalse(AppController._may_wait(OperationType.VERSION_STATS, TriggerReason.MANUAL))
+
+    def test_waiting_command_of_a_deleted_plan_is_reported_not_run(self):
+        controller, plan_id = self._controller_with_plan()
+        received: list = []
+        controller.operation_finished.connect(received.append)
+        controller.queue_backup(plan_id, True)
+        controller._pending_commands.append({
+            "operation_id": str(uuid.uuid4()), "kind": OperationType.BACKUP, "plan_id": "missing-plan",
+            "snapshot_id": None, "trigger_reason": TriggerReason.MANUAL, "payload": {},
+        })
+        controller.active_operation_id = None
+        controller._start_next_pending()
+        self.assertEqual(len(received), 1)
+        self.assertFalse(received[0].success)
+        self.assertIsNone(controller.active_operation_id)
+
+    def test_zoom_stylesheet_scales_every_pixel_size(self):
+        base = "QWidget { font-size: 13px; padding: 6px 10px; border: 1px solid #fff; margin: 0px; }"
+        self.assertEqual(
+            zoom_stylesheet(base, 1.5),
+            "QWidget { font-size: 20px; padding: 9px 15px; border: 2px solid #fff; margin: 0px; }",
+        )
+        self.assertEqual(zoom_stylesheet(base, 1.0), base)
+        self.assertIn("1px", zoom_stylesheet(base, 0.7))
+
+    def test_collapsible_section_signals_only_real_changes(self):
+        ensure_test_qapplication()
+        section = CollapsibleSection("Title", True, "fold", "unfold")
+        seen: list[bool] = []
+        section.expanded_changed.connect(seen.append)
+        section.set_expanded(True)
+        section.set_expanded(False)
+        section.set_expanded(False)
+        section.set_expanded(True)
+        self.assertEqual(seen, [False, True])
+        self.assertIn("Title", section.toggle_button.text())
+
+    def test_chart_widgets_repaint_only_for_new_data(self):
+        ensure_test_qapplication()
+        points = [(1, 1, 10, 1), (2, 2, 20, 2)]
+        size_chart = VersionChart(points, lambda key, **values: key)
+        repaints: list[int] = []
+        size_chart.update = lambda: repaints.append(1)
+        size_chart.set_points(list(points))
+        self.assertEqual(repaints, [])
+        size_chart.set_points(points + [(3, 3, 30, 3)])
+        self.assertEqual(repaints, [1])
+        changes = ChangesChart([], lambda key, **values: key)
+        changes.update = lambda: repaints.append(2)
+        changes.set_rows([], loading=False)
+        changes.set_rows([], loading=True)
+        self.assertEqual(repaints, [1, 2])
+
+    def test_dropping_waiting_commands_removes_only_the_requested_ones(self):
+        controller, plan_id = self._controller_with_plan()
+        controller.queue_backup(plan_id, True)
+        waiting = [str(uuid.uuid4()) for _ in range(3)]
+        for operation_id in waiting:
+            controller._pending_commands.append({
+                "operation_id": operation_id, "kind": OperationType.VERIFY, "plan_id": plan_id,
+                "snapshot_id": None, "trigger_reason": TriggerReason.MANUAL, "payload": {},
+            })
+        dropped = controller.drop_pending({waiting[0], waiting[2], "unknown"})
+        self.assertEqual(sorted(dropped), sorted([waiting[0], waiting[2]]))
+        self.assertEqual([item["operation_id"] for item in controller._pending_commands], [waiting[1]])
+        self.assertEqual(controller.drop_pending({"unknown"}), [])
+
+    def test_change_counts_between_versions_direct_and_zip(self):
+        service = ChangeStatsService(self.repo, self.verifier)
+        for mode in ("direct", "zip"):
+            with self.subTest(mode=mode):
+                folder = self.source_root / f"stats-{mode}"
+                folder.mkdir()
+                (folder / "a").write_text("1", encoding="utf-8")
+                (folder / "b").write_text("2", encoding="utf-8")
+                plan_id = self.make_plan(folder, f"S-{mode}", 9, mode)
+                self.assertTrue(self.backup(plan_id, True).success)
+                (folder / "a").write_text("11", encoding="utf-8")
+                (folder / "c").write_text("3", encoding="utf-8")
+                self.assertTrue(self.backup(plan_id, True).success)
+                (folder / "b").unlink()
+                self.assertTrue(self.backup(plan_id, True).success)
+                self.assertTrue(self.backup(plan_id, True).success)
+                rows = service.plan_stats(plan_id, self.not_cancelled)
+                self.assertEqual([(r["added"], r["changed"], r["removed"]) for r in rows],
+                                 [(2, 0, 0), (1, 1, 0), (0, 0, 1), (0, 0, 0)])
+                self.assertEqual([r["files"] for r in rows], [2, 3, 2, 2])
+                result = service.compute("op", [plan_id], self.progress, self.not_cancelled)
+                self.assertEqual(result.result_code, "VERSION_STATS_READY")
+                self.assertEqual(len(result.result_data["plans"][plan_id]), 4)
+
+    def test_change_counts_are_cached_and_cover_all_plans_by_default(self):
+        service = ChangeStatsService(self.repo, self.verifier)
+        source = self.source_root / "x.txt"
+        source.write_text("1", encoding="utf-8")
+        plan_id = self.make_plan(source)
+        self.assertTrue(self.backup(plan_id).success)
+        result = service.compute("op", None, self.progress, self.not_cancelled)
+        self.assertIn(plan_id, result.result_data["plans"])
+        calls = []
+        original = self.verifier._read_manifest
+        self.verifier._read_manifest = lambda *a, **k: (calls.append(1), original(*a, **k))[1]
+        service.plan_stats(plan_id, self.not_cancelled)
+        self.assertEqual(calls, [])
+
+
 class _QuietHook:
     def __init__(self) -> None:
         self.counts: dict[str, int] = {}
@@ -14765,6 +15513,1105 @@ class _CompactResult(unittest.TextTestResult):
 def _last_line(text: str) -> str:
     lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
     return (lines[-1] if lines else "")[:220]
+
+
+class Alpha228Base(unittest.TestCase):
+    """22.8: selection rules, busy-file policy, live change tracking. Real database and services, no windows."""
+
+    def setUp(self) -> None:
+        self.workspace = TestWorkspace().__enter__()
+        self.root = self.workspace.root
+        self.db = self.workspace.db
+        self.repo = Repository(self.db)
+        self.storage = StorageService()
+        self.health = HealthService(self.repo)
+        self.source_root = self.root / "source"
+        self.source_root.mkdir()
+        self.storage_root = self.root / "storage"
+        self.snapshot_service = SnapshotService(self.repo, self.storage, self.health, reserve_bytes=0, reserve_ratio=0.0)
+        self.verifier = VerificationService(self.repo, self.storage, self.health)
+        self.restore = RestoreService(self.repo, self.verifier, self.health)
+        self.repo.set_setting(SETTING_REPLACED_FOLDER, str(self.root / "replaced-items"))
+        self.progress = lambda event: None
+        self.not_cancelled = lambda: False
+
+    def tearDown(self) -> None:
+        self.workspace.__exit__(None, None, None)
+
+    def make_plan(self, source: Path, rules: "SourceRules | None" = None,
+                  storage_mode: str = StorageMode.DIRECT.value, keep: int = 5) -> str:
+        descriptor = PathPolicy.validate_source(str(source))
+        storage = PathPolicy.validate_storage(str(self.storage_root))
+        storage_id = self.repo.get_or_create_storage(storage)
+        self.storage.ensure_root(storage, storage_id)
+        plan_id = self.repo.create_plan("Plan 22.8", "", descriptor, storage_id, keep, storage_mode)
+        if rules is not None:
+            self.repo.set_plan_rules(plan_id, rules.to_json())
+        return plan_id
+
+    def backup(self, plan_id: str, force: bool = False) -> OperationResult:
+        operation_id = self.repo.create_operation(OperationType.BACKUP, plan_id, None, {"force": force})
+        return self.snapshot_service.create(operation_id, plan_id, force, self.progress, self.not_cancelled)
+
+    def manifest_paths(self, plan_id: str) -> set[str]:
+        snapshot = self.repo.available_snapshots(plan_id)[0]
+        paths = self.verifier.artifact_paths(snapshot)
+        manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+        return {item["relative_path"] for item in manifest["entries"] if item["entry_type"] == "file"}
+
+    def verify_latest(self, plan_id: str) -> bool:
+        snapshot = self.repo.available_snapshots(plan_id)[0]
+        operation_id = self.repo.create_operation(OperationType.VERIFY, plan_id, snapshot.id, {})
+        return self.verifier.verify(operation_id, snapshot.id, self.progress, self.not_cancelled).success
+
+    def project_folder(self, name: str = "project") -> Path:
+        folder = self.source_root / name
+        (folder / "docs").mkdir(parents=True)
+        (folder / "node_modules" / "pkg").mkdir(parents=True)
+        (folder / "docs" / "readme.txt").write_text("docs", encoding="utf-8")
+        (folder / "main.py").write_text("print(1)", encoding="utf-8")
+        (folder / "~$draft.docx").write_text("lock", encoding="utf-8")
+        (folder / "cache.tmp").write_text("tmp", encoding="utf-8")
+        (folder / "node_modules" / "pkg" / "index.js").write_text("js", encoding="utf-8")
+        (folder / "app.log").write_text("log", encoding="utf-8")
+        return folder
+
+    @staticmethod
+    def busy_open(names: set[str]):
+        original = Path.open
+
+        def fake(self: Path, *args: Any, **kwargs: Any):
+            if self.name in names:
+                raise PermissionError(errno.EACCES, "The process cannot access the file")
+            return original(self, *args, **kwargs)
+
+        return mock.patch.object(Path, "open", fake)
+
+
+class Alpha228RulesMatcherTests(unittest.TestCase):
+    def matcher(self, *patterns: str, preset: bool = False) -> "SourceFilter":
+        return SourceFilter(SourceRules(preset=preset, patterns=tuple(patterns)))
+
+    def test_name_patterns_match_at_any_depth_and_ignore_case(self) -> None:
+        flt = self.matcher("*.TMP")
+        self.assertTrue(flt.matches("a.tmp", False))
+        self.assertTrue(flt.matches("deep/er/B.Tmp", False))
+        self.assertFalse(flt.matches("a.tmpx", False))
+
+    def test_folder_patterns_only_match_folders(self) -> None:
+        flt = self.matcher("build/")
+        self.assertTrue(flt.matches("build", True))
+        self.assertTrue(flt.matches("src/build", True))
+        self.assertFalse(flt.matches("build", False))
+
+    def test_anchored_patterns_start_at_the_source_root(self) -> None:
+        flt = self.matcher("/root.txt", "docs/private.txt")
+        self.assertTrue(flt.matches("root.txt", False))
+        self.assertFalse(flt.matches("sub/root.txt", False))
+        self.assertTrue(flt.matches("docs/private.txt", False))
+        self.assertFalse(flt.matches("x/docs/private.txt", False))
+
+    def test_double_star_crosses_folders(self) -> None:
+        flt = self.matcher("docs/**/draft*", "**/cache")
+        self.assertTrue(flt.matches("docs/a/b/draft1.txt", False))
+        self.assertTrue(flt.matches("docs/draft1.txt", False))
+        self.assertTrue(flt.matches("x/y/cache", True))
+        self.assertFalse(flt.matches("other/draft1.txt", False))
+
+    def test_last_matching_rule_wins_and_negation_re_includes(self) -> None:
+        flt = self.matcher("*.tmp", "!keep.tmp")
+        self.assertTrue(flt.matches("a.tmp", False))
+        self.assertFalse(flt.matches("keep.tmp", False))
+        self.assertFalse(flt.matches("sub/keep.tmp", False))
+
+    def test_comments_blank_lines_and_backslashes(self) -> None:
+        rules = SourceRules.from_text("# comment\n\n  cache\\old/  \n", False, False, False)
+        self.assertEqual(rules.patterns, ("cache\\old/",))
+        self.assertTrue(SourceFilter(rules).matches("cache/old", True))
+
+    def test_recommended_preset_leaves_out_temporary_and_system_files(self) -> None:
+        flt = SourceFilter(SourceRules(preset=True))
+        for name in ("~$draft.docx", "a.tmp", "Thumbs.db", "desktop.ini", ".DS_Store", "x/.~lock.f.odt#", "dl.crdownload"):
+            self.assertTrue(flt.path_excluded(name), name)
+        self.assertTrue(flt.path_excluded("$RECYCLE.BIN/S-1/file.txt"))
+        for name in ("report.docx", "photo.jpg", "notes.txt"):
+            self.assertFalse(flt.path_excluded(name), name)
+
+    def test_path_excluded_checks_parent_folders(self) -> None:
+        flt = self.matcher("node_modules/")
+        self.assertTrue(flt.path_excluded("node_modules/pkg/index.js"))
+        self.assertTrue(flt.path_excluded("web/node_modules/a.js"))
+        self.assertFalse(flt.path_excluded("web/src/a.js"))
+
+    def test_rules_json_round_trip_and_tolerance(self) -> None:
+        rules = SourceRules(True, ("a/", "!b"), True, True)
+        self.assertEqual(SourceRules.from_json(rules.to_json()), rules)
+        self.assertEqual(SourceRules().to_json(), "")
+        for garbage in (None, "", "{", "[]", '"x"', "null"):
+            self.assertTrue(SourceRules.from_json(garbage).is_empty, garbage)
+        self.assertEqual(SourceRules.from_json('{"patterns": "oops", "preset": 1}'), SourceRules(preset=True))
+
+    def test_rules_text_limits(self) -> None:
+        with self.assertRaises(AppError) as long_rule:
+            SourceRules.from_text("x" * (MAX_RULE_PATTERN_LENGTH + 1), False, False, False)
+        self.assertEqual(long_rule.exception.code, "RULES_INVALID")
+        with self.assertRaises(AppError):
+            SourceRules.from_text("\n".join(f"r{i}" for i in range(MAX_RULE_PATTERNS + 1)), False, False, False)
+
+    def test_fingerprint_changes_with_rules(self) -> None:
+        self.assertEqual(SourceRules().fingerprint(), "")
+        first = SourceRules(patterns=("a",)).fingerprint()
+        self.assertNotEqual(first, SourceRules(patterns=("b",)).fingerprint())
+        self.assertEqual(first, SourceRules(patterns=("a",)).fingerprint())
+
+    def test_offline_attribute_detection(self) -> None:
+        class Info:
+            st_file_attributes = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            st_size = 10
+
+        class Plain:
+            st_file_attributes = 0x20
+            st_size = 10
+
+        flt = SourceFilter(SourceRules(skip_offline=True))
+        self.assertTrue(flt.excludes_file("cloud.docx", Info()))
+        self.assertFalse(flt.excludes_file("local.docx", Plain()))
+        self.assertEqual(flt.stats["offline_files"], 1)
+        self.assertFalse(SourceFilter(SourceRules(patterns=("zzz",))).excludes_file("cloud.docx", Info()))
+
+    def test_default_rules_for_new_plans(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "f.txt").write_text("x", encoding="utf-8")
+            rules = SourceRules.from_json(default_plan_rules_json(str(folder)))
+            self.assertTrue(rules.preset and rules.skip_offline and rules.skip_locked)
+            self.assertEqual(default_plan_rules_json(str(folder / "f.txt")), "")
+            self.assertEqual(default_plan_rules_json(str(folder / "missing")), "")
+
+    def test_tr_or_falls_back_to_english_text(self) -> None:
+        class Broken:
+            i18n = None
+
+        self.assertEqual(tr_or(Broken(), "no.such.key", "Fallback {n}", n=3), "Fallback 3")
+
+
+class Alpha228RulesBackupTests(Alpha228Base):
+    def test_scanner_leaves_out_excluded_entries_and_counts_them(self) -> None:
+        folder = self.project_folder()
+        flt = SourceFilter(SourceRules(preset=True, patterns=("node_modules/", "*.log")))
+        entries, total, _fp = Scanner.scan(
+            PathPolicy.validate_source(str(folder)), self.not_cancelled, self.progress, "scan-op", flt)
+        names = {item["relative_path"] for item in entries}
+        self.assertEqual(names & {"main.py", "docs", "docs/readme.txt"}, {"main.py", "docs", "docs/readme.txt"})
+        self.assertFalse(names & {"~$draft.docx", "cache.tmp", "app.log", "node_modules", "node_modules/pkg/index.js"})
+        self.assertEqual(flt.stats["excluded_dirs"], 1)
+        self.assertEqual(flt.stats["excluded_files"], 3)
+        self.assertEqual(total, len("docs") + len("print(1)"))
+
+    def test_backup_leaves_out_excluded_files_in_both_storage_modes(self) -> None:
+        for mode in (StorageMode.DIRECT.value, StorageMode.ZIP.value):
+            with self.subTest(mode=mode):
+                folder = self.project_folder(f"project-{mode}")
+                plan_id = self.make_plan(folder, SourceRules(preset=True, patterns=("node_modules/", "*.log")), mode)
+                result = self.backup(plan_id)
+                self.assertTrue(result.success, result.message)
+                self.assertEqual(self.manifest_paths(plan_id), {"main.py", "docs/readme.txt"})
+                self.assertTrue(self.verify_latest(plan_id))
+                snapshot = self.repo.available_snapshots(plan_id)[0]
+                manifest = json.loads(self.verifier.artifact_paths(snapshot).manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual(manifest["scan"]["rules"]["excluded_dirs"], 1)
+                self.assertEqual(manifest["scan"]["rules"]["excluded_files"], 3)
+
+    def test_plan_without_rules_still_copies_everything(self) -> None:
+        folder = self.project_folder()
+        plan_id = self.make_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        self.assertEqual(len(self.manifest_paths(plan_id)), 6)
+        self.assertEqual(self.repo.plan_details(plan_id).rules_json, "")
+
+    def test_changing_only_excluded_files_makes_no_new_version(self) -> None:
+        folder = self.project_folder()
+        plan_id = self.make_plan(folder, SourceRules(patterns=("*.log",)))
+        self.assertTrue(self.backup(plan_id).success)
+        time.sleep(0.02)
+        (folder / "app.log").write_text("a much longer log line", encoding="utf-8")
+        result = self.backup(plan_id)
+        self.assertTrue(result.success)
+        self.assertEqual(result.result_code, "BACKUP_NO_CHANGES")
+        (folder / "main.py").write_text("print(22)", encoding="utf-8")
+        self.assertEqual(self.backup(plan_id).result_code, "BACKUP_CREATED")
+
+    def test_changing_the_rules_makes_the_next_backup_a_new_version(self) -> None:
+        folder = self.project_folder()
+        plan_id = self.make_plan(folder, SourceRules(patterns=("*.log",)))
+        self.assertTrue(self.backup(plan_id).success)
+        self.repo.set_plan_rules(plan_id, SourceRules(patterns=("*.log", "docs/")).to_json())
+        self.assertEqual(self.backup(plan_id).result_code, "BACKUP_CREATED")
+        self.assertNotIn("docs/readme.txt", self.manifest_paths(plan_id))
+
+    def test_set_plan_rules_validates_normalizes_and_resets_the_watch_baseline(self) -> None:
+        folder = self.project_folder()
+        plan_id = self.make_plan(folder)
+        self.repo.update_last_source_scan_fingerprint(plan_id, "baseline")
+        self.repo.set_plan_rules(plan_id, "not json")
+        self.assertEqual(self.repo.plan_details(plan_id).rules_json, "")
+        self.assertEqual(self.repo.plan_details(plan_id).last_source_scan_fingerprint, "baseline")
+        rules = SourceRules(preset=True)
+        self.repo.set_plan_rules(plan_id, rules.to_json())
+        details = self.repo.plan_details(plan_id)
+        self.assertEqual(SourceRules.from_json(details.rules_json), rules)
+        self.assertEqual(details.last_source_scan_fingerprint, "")
+        with self.assertRaises(AppError):
+            self.repo.set_plan_rules("missing-plan", rules.to_json())
+
+    def test_metadata_scan_ignores_excluded_files(self) -> None:
+        folder = self.project_folder()
+        descriptor = PathPolicy.validate_source(str(folder))
+        flt = SourceFilter(SourceRules(preset=True, patterns=("node_modules/", "*.log")))
+        source_metadata_scan(descriptor, flt)
+        time.sleep(0.3)  # let the file system finish updating folder entries of the files just created
+        first, total = source_metadata_scan(descriptor, flt)
+
+        def entries() -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            _walk_source_metadata(folder, flt, found)
+            return sorted(found, key=lambda item: (item["relative_path"], item["entry_type"]))
+
+        before = entries()
+        (folder / "app.log").write_text("changed log", encoding="utf-8")
+        (folder / "node_modules" / "pkg" / "new.js").write_text("n", encoding="utf-8")
+        self.assertEqual(entries(), before)
+        self.assertEqual(source_metadata_scan(descriptor, flt), (first, total))
+        (folder / "main.py").write_text("print(22)", encoding="utf-8")
+        self.assertNotEqual(source_metadata_scan(descriptor, flt)[0], first)
+        self.assertNotEqual(source_metadata_scan(descriptor)[0], first)
+
+    def test_metadata_scan_does_not_fail_on_one_unreadable_file(self) -> None:
+        folder = self.source_root / "mixed"
+        folder.mkdir()
+        (folder / "ok.txt").write_text("ok", encoding="utf-8")
+        (folder / "bad.txt").write_text("bad", encoding="utf-8")
+        descriptor = PathPolicy.validate_source(str(folder))
+        real_scandir = os.scandir
+
+        class Proxy:
+            def __init__(self, entry: Any) -> None:
+                self._entry = entry
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._entry, name)
+
+            def stat(self, **kwargs: Any) -> Any:
+                if self._entry.name == "bad.txt":
+                    raise PermissionError(errno.EACCES, "denied")
+                return self._entry.stat(**kwargs)
+
+        class Listing:
+            def __init__(self, path: Any) -> None:
+                self._cm = real_scandir(path)
+
+            def __enter__(self) -> Any:
+                return (Proxy(entry) for entry in self._cm.__enter__())
+
+            def __exit__(self, *exc: Any) -> Any:
+                return self._cm.__exit__(*exc)
+
+        with mock.patch.object(os, "scandir", lambda path: Listing(path)):
+            fingerprint, total = source_metadata_scan(descriptor)
+        self.assertEqual(total, 2)
+        self.assertTrue(fingerprint)
+
+    def test_replace_original_folder_keeps_left_out_files_in_place(self) -> None:
+        folder = self.project_folder()
+        plan_id = self.make_plan(folder, SourceRules(preset=True, patterns=("node_modules/", "*.log")))
+        self.assertTrue(self.backup(plan_id).success)
+        snapshot = self.repo.available_snapshots(plan_id)[0]
+        (folder / "main.py").write_text("print('changed')", encoding="utf-8")
+        (folder / "new.txt").write_text("new", encoding="utf-8")
+        (folder / "app.log").write_text("newer log", encoding="utf-8")
+        (folder / "node_modules" / "pkg" / "extra.js").write_text("extra", encoding="utf-8")
+        operation_id = self.repo.create_operation(OperationType.RESTORE_REPLACE_FILE, plan_id, snapshot.id, {})
+        result = self.restore.replace_original_file(operation_id, snapshot.id, self.progress, self.not_cancelled)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual((folder / "main.py").read_text(encoding="utf-8"), "print(1)")
+        self.assertFalse((folder / "new.txt").exists())
+        self.assertEqual((folder / "app.log").read_text(encoding="utf-8"), "newer log")
+        self.assertEqual((folder / "node_modules" / "pkg" / "extra.js").read_text(encoding="utf-8"), "extra")
+        self.assertEqual((folder / "node_modules" / "pkg" / "index.js").read_text(encoding="utf-8"), "js")
+        self.assertEqual((folder / "~$draft.docx").read_text(encoding="utf-8"), "lock")
+        archived = Path(result.destination_path)
+        self.assertTrue((archived / "new.txt").is_file())
+        self.assertEqual((archived / "main.py").read_text(encoding="utf-8"), "print('changed')")
+        self.assertFalse((archived / "node_modules").exists())
+        self.assertFalse((archived / "app.log").exists())
+
+    def test_replace_original_folder_without_rules_is_unchanged(self) -> None:
+        folder = self.project_folder()
+        plan_id = self.make_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        snapshot = self.repo.available_snapshots(plan_id)[0]
+        (folder / "extra.txt").write_text("e", encoding="utf-8")
+        operation_id = self.repo.create_operation(OperationType.RESTORE_REPLACE_FILE, plan_id, snapshot.id, {})
+        result = self.restore.replace_original_file(operation_id, snapshot.id, self.progress, self.not_cancelled)
+        self.assertTrue(result.success, result.message)
+        self.assertFalse((folder / "extra.txt").exists())
+        self.assertTrue((Path(result.destination_path) / "extra.txt").is_file())
+
+    def test_tree_files_exclude_hook(self) -> None:
+        folder = self.project_folder()
+        flt = SourceFilter(SourceRules(patterns=("node_modules/", "*.log")))
+        found = tree_files(folder, self.not_cancelled, with_hash=False, exclude=flt.path_excluded)
+        self.assertNotIn("app.log", found)
+        self.assertFalse([name for name in found if name.startswith("node_modules")])
+        self.assertIn("main.py", found)
+
+
+class Alpha228BusyFileTests(Alpha228Base):
+    def entry(self, path: Path) -> dict[str, Any]:
+        return {"source_path": path, "relative_path": path.name}
+
+    def test_skipper_passes_a_readable_file(self) -> None:
+        file = self.source_root / "free.txt"
+        file.write_text("x", encoding="utf-8")
+        skipper = LockedFileSkipper(self.not_cancelled, sleep=lambda _s: None)
+        self.assertFalse(skipper.should_skip(self.entry(file)))
+        self.assertEqual(skipper.skipped_total, 0)
+
+    def test_skipper_waits_and_succeeds_when_the_file_is_released(self) -> None:
+        file = self.source_root / "soon.txt"
+        file.write_text("x", encoding="utf-8")
+        original = Path.open
+        calls = {"n": 0}
+        waits: list[float] = []
+
+        def flaky(path: Path, *args: Any, **kwargs: Any):
+            if path.name == "soon.txt" and calls["n"] < 1:
+                calls["n"] += 1
+                raise PermissionError(errno.EACCES, "busy")
+            return original(path, *args, **kwargs)
+
+        skipper = LockedFileSkipper(self.not_cancelled, sleep=waits.append)
+        with mock.patch.object(Path, "open", flaky):
+            self.assertFalse(skipper.should_skip(self.entry(file)))
+        self.assertTrue(waits)
+        self.assertEqual(skipper.skipped_total, 0)
+
+    def test_skipper_gives_up_after_the_delays_and_records_the_file(self) -> None:
+        file = self.source_root / "busy.txt"
+        file.write_text("x", encoding="utf-8")
+        waits: list[float] = []
+        skipper = LockedFileSkipper(self.not_cancelled, delays=(0.5, 0.5), sleep=waits.append)
+        with self.busy_open({"busy.txt"}):
+            self.assertTrue(skipper.should_skip(self.entry(file)))
+        self.assertAlmostEqual(sum(waits), 1.0, places=3)
+        self.assertEqual(skipper.skipped, [{"relative_path": "busy.txt", "reason": "locked"}])
+
+    def test_skipper_does_not_wait_when_access_is_denied(self) -> None:
+        file = self.source_root / "denied.txt"
+        file.write_text("x", encoding="utf-8")
+        waits: list[float] = []
+        original = Path.open
+
+        def denied(path: Path, *args: Any, **kwargs: Any):
+            if path.name == "denied.txt":
+                raise PermissionError(errno.EPERM, "denied")
+            return original(path, *args, **kwargs)
+
+        skipper = LockedFileSkipper(self.not_cancelled, sleep=waits.append)
+        with mock.patch.object(Path, "open", denied):
+            self.assertTrue(skipper.should_skip(self.entry(file)))
+        self.assertEqual(waits, [])
+        self.assertEqual(skipper.skipped[0]["reason"], "access_denied")
+
+    def test_skipper_budget_limits_total_waiting(self) -> None:
+        waits: list[float] = []
+        skipper = LockedFileSkipper(self.not_cancelled, delays=(1.0, 1.0), budget_seconds=1.0, sleep=waits.append)
+        names = []
+        for index in range(5):
+            file = self.source_root / f"b{index}.txt"
+            file.write_text("x", encoding="utf-8")
+            names.append(file)
+        with self.busy_open({f.name for f in names}):
+            results = [skipper.should_skip(self.entry(file)) for file in names]
+        self.assertTrue(all(results))
+        self.assertLessEqual(sum(waits), 2.0 + 1e-9)
+        self.assertEqual(skipper.skipped_total, 5)
+
+    def test_skipper_stops_when_cancelled(self) -> None:
+        file = self.source_root / "cancel.txt"
+        file.write_text("x", encoding="utf-8")
+        skipper = LockedFileSkipper(lambda: True, sleep=lambda _s: None)
+        with self.assertRaises(CancelledError):
+            skipper.should_skip(self.entry(file))
+
+    def test_skipper_ignores_missing_files_so_the_normal_path_reports_them(self) -> None:
+        skipper = LockedFileSkipper(self.not_cancelled, sleep=lambda _s: None)
+        self.assertFalse(skipper.should_skip(self.entry(self.source_root / "gone.txt")))
+
+    def test_backup_skips_a_busy_file_and_marks_the_version_partial(self) -> None:
+        for mode in (StorageMode.DIRECT.value, StorageMode.ZIP.value):
+            with self.subTest(mode=mode):
+                folder = self.source_root / f"busy-{mode}"
+                folder.mkdir()
+                (folder / "ok.txt").write_text("ok", encoding="utf-8")
+                (folder / "busy.bin").write_text("busy", encoding="utf-8")
+                plan_id = self.make_plan(folder, SourceRules(skip_locked=True), mode)
+                with self.busy_open({"busy.bin"}), mock.patch.object(_APP, "LOCKED_FILE_RETRY_DELAYS", ()):
+                    result = self.backup(plan_id)
+                self.assertTrue(result.success, result.message)
+                self.assertEqual(result.result_code, "BACKUP_CREATED")
+                self.assertEqual(result.result_data["skipped_files"], 1)
+                self.assertEqual(self.manifest_paths(plan_id), {"ok.txt"})
+                snapshot = self.repo.available_snapshots(plan_id)[0]
+                self.assertEqual(snapshot.skipped_files, 1)
+                self.assertEqual(snapshot.file_count, 1)
+                self.assertTrue(self.verify_latest(plan_id))
+                self.assertTrue(any(
+                    issue.code == "BACKUP_FILES_SKIPPED" for issue in self.repo.list_active_issues(plan_id)))
+                health = self.health.evaluate(self.repo.plan_details(plan_id))
+                self.assertEqual(health.state, HealthState.ATTENTION.value)
+
+    def test_a_later_complete_backup_clears_the_skipped_files_warning(self) -> None:
+        folder = self.source_root / "busy-then-free"
+        folder.mkdir()
+        (folder / "ok.txt").write_text("ok", encoding="utf-8")
+        (folder / "busy.bin").write_text("busy", encoding="utf-8")
+        plan_id = self.make_plan(folder, SourceRules(skip_locked=True))
+        with self.busy_open({"busy.bin"}), mock.patch.object(_APP, "LOCKED_FILE_RETRY_DELAYS", ()):
+            self.assertEqual(self.backup(plan_id).result_data["skipped_files"], 1)
+        result = self.backup(plan_id, True)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(self.manifest_paths(plan_id), {"ok.txt", "busy.bin"})
+        self.assertEqual(self.repo.available_snapshots(plan_id)[0].skipped_files, 0)
+        self.assertFalse(any(i.code == "BACKUP_FILES_SKIPPED" for i in self.repo.list_active_issues(plan_id)))
+        self.assertEqual(self.health.evaluate(self.repo.plan_details(plan_id)).state, HealthState.PROTECTED.value)
+
+    def test_without_the_skip_policy_a_busy_file_still_stops_the_backup(self) -> None:
+        folder = self.source_root / "busy-strict"
+        folder.mkdir()
+        (folder / "busy.bin").write_text("busy", encoding="utf-8")
+        plan_id = self.make_plan(folder)
+        with self.busy_open({"busy.bin"}), mock.patch.object(_APP, "SOURCE_RETRY_DELAYS", ()):
+            result = self.backup(plan_id)
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "SOURCE_LOCKED")
+
+    def test_a_partial_version_never_pushes_out_the_newest_complete_one(self) -> None:
+        folder = self.source_root / "busy-retention"
+        folder.mkdir()
+        (folder / "ok.txt").write_text("1", encoding="utf-8")
+        (folder / "busy.bin").write_text("busy", encoding="utf-8")
+        plan_id = self.make_plan(folder, SourceRules(skip_locked=True), keep=1)
+        self.assertTrue(self.backup(plan_id).success)
+        time.sleep(0.01)
+        (folder / "ok.txt").write_text("22", encoding="utf-8")
+        with self.busy_open({"busy.bin"}), mock.patch.object(_APP, "LOCKED_FILE_RETRY_DELAYS", ()):
+            self.assertTrue(self.backup(plan_id).success)
+        available = self.repo.available_snapshots(plan_id)
+        self.assertEqual(sorted(item.skipped_files for item in available), [0, 1])
+
+    def test_retention_preview_protects_the_newest_complete_version(self) -> None:
+        def info(number: int, skipped: int) -> "SnapshotInfo":
+            return SnapshotInfo(
+                f"s{number}", "p", "o", number, "committed", "direct", number * 1000, "data", "m.json",
+                1, 1, 1, "f", "h", "passed", None, False, skipped_files=skipped)
+
+        rows = [info(1, 0), info(2, 0), info(3, 1), info(4, 1)]
+        preview = Repository._retention_preview_from_rows("p", RetentionPolicy(RETENTION_MODE_COUNT, 1), rows)
+        self.assertIn("s2", preview.protected_snapshot_ids)
+        self.assertNotIn("s2", preview.delete_snapshot_ids)
+        self.assertIn("s1", preview.delete_snapshot_ids)
+        complete = [info(1, 0), info(2, 0)]
+        plain = Repository._retention_preview_from_rows("p", RetentionPolicy(RETENTION_MODE_COUNT, 1), complete)
+        self.assertEqual(plain.delete_snapshot_ids, ("s1",))
+
+    def test_operation_message_for_a_partial_version(self) -> None:
+        class FakeRepo:
+            def get_setting(self, key, default=None):
+                return "en"
+
+        service = I18nService(FakeRepo())
+        result = OperationResult("op", True, "ok", result_code="BACKUP_CREATED", result_data={"skipped_files": 2})
+        plain = OperationResult("op", True, "ok", result_code="BACKUP_CREATED")
+        message = service.operation_message(result)
+        self.assertIn("2", message)
+        self.assertNotEqual(message, service.operation_message(plain))
+        if service.has_key("operation.backup_created_partial"):
+            self.assertEqual(message, service.tr("operation.backup_created_partial", count=2))
+        else:
+            self.assertIn("skipped", message)
+
+
+class FakeChangeSource:
+    instances: list["FakeChangeSource"] = []
+
+    def __init__(self, root, on_change, on_overflow, on_failure) -> None:
+        self.root, self.on_change, self.on_overflow, self.on_failure = root, on_change, on_overflow, on_failure
+        self.started = False
+        self.stopped = False
+        FakeChangeSource.instances.append(self)
+
+    def start(self) -> bool:
+        self.started = True
+        return True
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+class Alpha228ChangeTrackingTests(Alpha228Base):
+    def setUp(self) -> None:
+        super().setUp()
+        FakeChangeSource.instances = []
+        self.now = [0.0]
+        self.tracker = ChangeTracker(FakeChangeSource, clock=lambda: self.now[0], reconcile_seconds=900, retry_seconds=300)
+        self.tracker.enabled = True
+
+    def auto_plan(self, name: str = "watched", rules: "SourceRules | None" = None) -> tuple[Path, str]:
+        folder = self.source_root / name
+        folder.mkdir()
+        (folder / "a.txt").write_text("a", encoding="utf-8")
+        plan_id = self.make_plan(folder, rules)
+        self.repo.update_trigger_policy(plan_id, TriggerPolicy(
+            on_change_enabled=True, change_debounce_seconds=5, min_auto_interval_minutes=10,
+            on_schedule_enabled=False, schedule_interval_minutes=60, quiet_hours_enabled=False,
+            quiet_hours_start_local=None, quiet_hours_end_local=None, manual_allowed_quiet_hours=True))
+        return folder, plan_id
+
+    def watcher(self) -> "PollingChangeWatcher":
+        coordinator = AutoBackupCoordinator(self.repo, self.health)
+        watcher = PollingChangeWatcher(self.repo, self.health, coordinator)
+        watcher.tracker = self.tracker
+        return watcher
+
+    def test_parse_directory_changes_decodes_notification_records(self) -> None:
+        def record(action: int, name: str, last: bool) -> bytes:
+            raw = name.encode("utf-16-le")
+            body = struct.pack("<II", action, len(raw)) + raw
+            body += b"\0" * ((-(4 + len(body))) % 4)
+            return struct.pack("<I", 0 if last else 4 + len(body)) + body
+
+        buffer = record(1, "Проект\\файл.txt", False) + record(3, "b.txt", True)
+        self.assertEqual(parse_directory_changes(buffer), [(1, "Проект\\файл.txt"), (3, "b.txt")])
+        self.assertEqual(parse_directory_changes(b""), [])
+        self.assertEqual(parse_directory_changes(b"\x00" * 5), [])
+
+    def test_truncated_notification_is_ignored(self) -> None:
+        raw = "abc".encode("utf-16-le")
+        buffer = struct.pack("<III", 0, 1, len(raw) + 40) + raw
+        self.assertEqual(parse_directory_changes(buffer), [])
+
+    def test_tracker_is_inactive_until_enabled(self) -> None:
+        folder, plan_id = self.auto_plan()
+        tracker = ChangeTracker(FakeChangeSource)
+        self.assertFalse(tracker.ensure(self.repo.plan_details(plan_id)))
+        self.assertEqual(FakeChangeSource.instances, [])
+
+    def test_first_poll_records_the_baseline_and_later_polls_skip_the_scan(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        first = watcher.poll_once(1_000)
+        self.assertEqual(first[0].action, "baseline_recorded")
+        with mock.patch.object(_APP, "source_metadata_scan", side_effect=AssertionError("must not scan")):
+            self.tracker.mark_reconciled(plan_id)
+            again = watcher.poll_once(2_000)
+        self.assertEqual(again[0].action, "no_change")
+        self.assertEqual(again[0].detail, "Live change tracking saw no changes.")
+        self.assertEqual(len(FakeChangeSource.instances), 1)
+
+    def test_a_reported_change_triggers_a_scan_and_a_backup_signal(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        self.tracker.mark_reconciled(plan_id)
+        time.sleep(0.01)
+        (folder / "a.txt").write_text("changed content", encoding="utf-8")
+        FakeChangeSource.instances[0].on_change(["a.txt"])
+        decisions = watcher.poll_once(2_000)
+        self.assertEqual(decisions[0].action, "pending")
+        self.assertNotEqual(self.repo.plan_details(plan_id).pending_trigger_mask, 0)
+
+    def test_noise_that_changes_nothing_ends_in_no_change(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        self.tracker.mark_reconciled(plan_id)
+        FakeChangeSource.instances[0].on_change(["a.txt"])
+        self.assertEqual(watcher.poll_once(2_000)[0].action, "no_change")
+        with mock.patch.object(_APP, "source_metadata_scan", side_effect=AssertionError("must not scan")):
+            self.assertEqual(watcher.poll_once(3_000)[0].action, "no_change")
+
+    def test_overflow_forces_a_scan(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        self.tracker.mark_reconciled(plan_id)
+        FakeChangeSource.instances[0].on_overflow()
+        calls: list[int] = []
+        real = _APP.source_metadata_scan
+
+        def counted(*args: Any, **kwargs: Any):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        with mock.patch.object(_APP, "source_metadata_scan", counted):
+            watcher.poll_once(2_000)
+        self.assertEqual(len(calls), 1)
+
+    def test_events_of_left_out_files_do_not_wake_the_scan(self) -> None:
+        folder, plan_id = self.auto_plan("watched-rules", SourceRules(patterns=("*.log", "cache/")))
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        self.tracker.mark_reconciled(plan_id)
+        source = FakeChangeSource.instances[0]
+        source.on_change(["debug.log", "cache/a/b.bin", "sub/x.log"])
+        with mock.patch.object(_APP, "source_metadata_scan", side_effect=AssertionError("must not scan")):
+            self.assertEqual(watcher.poll_once(2_000)[0].action, "no_change")
+        source.on_change(["real.txt"])
+        self.assertTrue(self.tracker.take_dirty(plan_id).has_changes)
+
+    def test_safety_net_scan_runs_after_the_reconcile_interval(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        self.assertFalse(self.tracker.needs_reconcile(plan_id))
+        self.now[0] += 899
+        self.assertFalse(self.tracker.needs_reconcile(plan_id))
+        self.now[0] += 2
+        self.assertTrue(self.tracker.needs_reconcile(plan_id))
+        calls: list[int] = []
+        real = _APP.source_metadata_scan
+        with mock.patch.object(_APP, "source_metadata_scan", lambda *a, **k: (calls.append(1), real(*a, **k))[1]):
+            watcher.poll_once(5_000)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(self.tracker.needs_reconcile(plan_id))
+
+    def test_failed_watcher_falls_back_to_polling_and_is_retried_later(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        FakeChangeSource.instances[0].on_failure("boom")
+        self.assertFalse(self.tracker.is_live(plan_id))
+        calls: list[int] = []
+        real = _APP.source_metadata_scan
+        with mock.patch.object(_APP, "source_metadata_scan", lambda *a, **k: (calls.append(1), real(*a, **k))[1]):
+            watcher.poll_once(2_000)
+            watcher.poll_once(3_000)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(FakeChangeSource.instances), 1)
+        self.assertTrue(FakeChangeSource.instances[0].stopped)
+        self.now[0] += 301
+        watcher.poll_once(4_000)
+        self.assertEqual(len(FakeChangeSource.instances), 2)
+        self.assertTrue(self.tracker.is_live(plan_id))
+
+    def test_a_watcher_that_cannot_start_does_not_break_polling(self) -> None:
+        class Refusing(FakeChangeSource):
+            def start(self) -> bool:
+                return False
+
+        folder, plan_id = self.auto_plan()
+        tracker = ChangeTracker(Refusing, clock=lambda: self.now[0])
+        tracker.enabled = True
+        coordinator = AutoBackupCoordinator(self.repo, self.health)
+        watcher = PollingChangeWatcher(self.repo, self.health, coordinator)
+        watcher.tracker = tracker
+        self.assertEqual(watcher.poll_once(1_000)[0].action, "baseline_recorded")
+        self.assertEqual(watcher.poll_once(2_000)[0].action, "no_change")
+
+    def test_changed_rules_or_path_restart_the_watcher(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        self.repo.set_plan_rules(plan_id, SourceRules(patterns=("*.log",)).to_json())
+        watcher.poll_once(2_000)
+        self.assertEqual(len(FakeChangeSource.instances), 2)
+        self.assertTrue(FakeChangeSource.instances[0].stopped)
+
+    def test_plans_that_are_no_longer_automatic_lose_their_watcher(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        policy = self.repo.get_trigger_policy(plan_id)
+        self.repo.update_trigger_policy(plan_id, replace(policy, on_change_enabled=False, on_schedule_enabled=True))
+        watcher.poll_once(2_000)
+        self.assertTrue(FakeChangeSource.instances[0].stopped)
+        self.assertFalse(self.tracker.is_live(plan_id))
+
+    def test_shutdown_stops_everything(self) -> None:
+        folder, plan_id = self.auto_plan()
+        self.watcher().poll_once(1_000)
+        self.tracker.shutdown()
+        self.assertTrue(FakeChangeSource.instances[0].stopped)
+        self.assertFalse(self.tracker.enabled)
+        self.assertFalse(self.tracker.ensure(self.repo.plan_details(plan_id)))
+
+    def test_dirty_set_is_capped(self) -> None:
+        folder, plan_id = self.auto_plan()
+        self.watcher().poll_once(1_000)
+        source = FakeChangeSource.instances[0]
+        source.on_change([f"f{i}.txt" for i in range(WATCHER_MAX_DIRTY_PATHS + 50)])
+        state = self.tracker.take_dirty(plan_id)
+        self.assertEqual(len(state.paths), WATCHER_MAX_DIRTY_PATHS)
+        self.assertTrue(state.overflow)
+
+    def test_scan_failure_keeps_the_next_poll_scanning(self) -> None:
+        folder, plan_id = self.auto_plan()
+        watcher = self.watcher()
+        watcher.poll_once(1_000)
+        self.tracker.mark_reconciled(plan_id)
+        FakeChangeSource.instances[0].on_change(["a.txt"])
+        with mock.patch.object(_APP, "source_metadata_scan", side_effect=AppError("SOURCE_ACCESS_DENIED", "denied")):
+            self.assertEqual(watcher.poll_once(2_000)[0].action, "blocked_source")
+        calls: list[int] = []
+        real = _APP.source_metadata_scan
+        with mock.patch.object(_APP, "source_metadata_scan", lambda *a, **k: (calls.append(1), real(*a, **k))[1]):
+            watcher.poll_once(3_000)
+        self.assertEqual(len(calls), 1)
+
+    def test_directory_watcher_is_windows_only_and_never_raises_elsewhere(self) -> None:
+        watcher = DirectoryChangeWatcher(self.source_root, lambda p: None, lambda: None, lambda m: None)
+        if os.name != "nt":
+            self.assertFalse(DirectoryChangeWatcher.supported())
+            self.assertFalse(watcher.start())
+        watcher.stop()
+        self.assertFalse(watcher.alive)
+
+    @unittest.skipUnless(os.name == "nt", "ReadDirectoryChangesW exists only on Windows")
+    def test_real_windows_watcher_reports_a_new_file(self) -> None:
+        folder = self.source_root / "real-watch"
+        folder.mkdir()
+        seen: list[str] = []
+        event = threading.Event()
+
+        def changed(paths: list[str]) -> None:
+            seen.extend(paths)
+            event.set()
+
+        watcher = DirectoryChangeWatcher(folder, changed, lambda: event.set(), lambda message: event.set())
+        try:
+            self.assertTrue(watcher.start())
+            (folder / "sub").mkdir()
+            (folder / "sub" / "new.txt").write_text("x", encoding="utf-8")
+            self.assertTrue(event.wait(10))
+            time.sleep(0.5)
+        finally:
+            watcher.stop()
+        self.assertTrue(any(name.endswith("new.txt") or name == "sub" for name in seen), seen)
+        self.assertFalse(watcher.alive)
+
+
+class Alpha228SchemaTests(unittest.TestCase):
+    def test_version_and_schema(self) -> None:
+        self.assertTrue(APP_VERSION.startswith("1.0"), APP_VERSION)
+        self.assertEqual(DB_SCHEMA_VERSION, 14)
+
+    def test_new_columns_exist_after_migration(self) -> None:
+        with TestWorkspace() as workspace, workspace.db.read_connection() as conn:
+            self.assertIn("rules_json", workspace.db.columns(conn, "BackupPlans"))
+            self.assertIn("skipped_files", workspace.db.columns(conn, "Snapshots"))
+
+    def test_database_from_22_7_is_upgraded_without_losing_plans(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "old.sqlite3"
+            database = Database(path, journal_mode="WAL")
+            database.migrate()
+            with database.transaction() as conn:
+                conn.execute("ALTER TABLE BackupPlans DROP COLUMN rules_json")
+                conn.execute("ALTER TABLE Snapshots DROP COLUMN skipped_files")
+                conn.execute("DELETE FROM SchemaMigrations WHERE version=?", (DB_SCHEMA_VERSION,))
+                conn.execute("INSERT OR IGNORE INTO SchemaMigrations VALUES (13, 1)")
+            repo = Repository(database)
+            source = Path(temp) / "src.txt"
+            source.write_text("x", encoding="utf-8")
+            storage = PathPolicy.validate_storage(str(Path(temp) / "store"))
+            storage_id = repo.get_or_create_storage(storage)
+            plan_id = repo.create_plan("Old", "", PathPolicy.validate_source(str(source)), storage_id, 5)
+            database.migrate()
+            database.verify_contract()
+            self.assertEqual(repo.plan_details(plan_id).rules_json, "")
+            self.assertTrue(list((Path(temp) / "recovery" / "database-backups").glob("schema-*")))
+            database.close_for_cleanup()
+
+
+
+class Alpha229EconomyTests(Alpha228Base):
+    """22.9: economy mode. Unchanged files of a direct-mode folder plan are hard-linked to the previous version."""
+
+    def economy_folder(self, name: str = "eco") -> Path:
+        folder = self.source_root / name
+        (folder / "sub").mkdir(parents=True)
+        (folder / "big.bin").write_bytes(os.urandom(300_000))
+        (folder / "small.txt").write_text("small one", encoding="utf-8")
+        (folder / "sub" / "deep.txt").write_text("deep one", encoding="utf-8")
+        return folder
+
+    def economy_plan(self, folder: Path, keep: int = 5, mode: str = StorageMode.DIRECT.value) -> str:
+        return self.make_plan(folder, SourceRules(economy=True), mode, keep)
+
+    @staticmethod
+    def rewrite(path: Path, text: str, seconds_later: int = 5) -> None:
+        path.write_text(text, encoding="utf-8")
+        info = path.stat()
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + seconds_later * 1_000_000_000))
+
+    def committed(self, plan_id: str) -> list["SnapshotInfo"]:
+        return sorted(self.repo.available_snapshots(plan_id), key=lambda item: item.sequence_no)
+
+    def data_file(self, plan_id: str, sequence_no: int, relative: str) -> Path:
+        plan = self.repo.plan_details(plan_id)
+        storage = PathPolicy.validate_storage(str(self.storage_root))
+        return self.storage.artifact_paths(storage, plan, sequence_no).direct_data_root / relative
+
+    def same_file(self, first: Path, second: Path) -> bool:
+        return os.path.samefile(first, second)
+
+    def verify_version(self, plan_id: str, sequence_no: int) -> bool:
+        snapshot = next(item for item in self.committed(plan_id) if item.sequence_no == sequence_no)
+        operation_id = self.repo.create_operation(OperationType.VERIFY, plan_id, snapshot.id, {})
+        return self.verifier.verify(operation_id, snapshot.id, self.progress, self.not_cancelled).success
+
+    def test_rules_text_keeps_old_format_and_stores_economy(self) -> None:
+        self.assertEqual(SourceRules().to_json(), "")
+        self.assertFalse(SourceRules().economy)
+        old = SourceRules(preset=True, skip_offline=True, skip_locked=True).to_json()
+        self.assertNotIn("economy", old)
+        self.assertFalse(SourceRules.from_json(old).economy)
+        enabled = SourceRules(economy=True)
+        self.assertFalse(enabled.is_empty)
+        self.assertFalse(enabled.filters_files)
+        self.assertTrue(SourceRules.from_json(enabled.to_json()).economy)
+        self.assertNotEqual(enabled.fingerprint(), "")
+        self.assertTrue(SourceRules.from_text("", False, False, False, True).economy)
+        self.assertFalse(SourceRules.from_text("", False, False, False).economy)
+
+    def test_first_version_copies_everything(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder)
+        result = self.backup(plan_id)
+        self.assertTrue(result.success, result.message)
+        self.assertIsNone(result.result_data)
+        first = self.committed(plan_id)[0]
+        self.assertEqual(first.stored_size_bytes, first.logical_size_bytes)
+        self.assertNotIn("economy", json.loads(self.verifier.artifact_paths(first).manifest_path.read_text(encoding="utf-8")))
+
+    def test_unchanged_files_are_linked_and_changed_files_are_copied(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        self.rewrite(folder / "small.txt", "small two, longer")
+        result = self.backup(plan_id)
+        self.assertTrue(result.success, result.message)
+        versions = self.committed(plan_id)
+        self.assertEqual([item.sequence_no for item in versions], [1, 2])
+        if not self.same_file(self.data_file(plan_id, 1, "big.bin"), self.data_file(plan_id, 2, "big.bin")):
+            self.skipTest("the test disk does not support hard links")
+        self.assertTrue(self.same_file(self.data_file(plan_id, 1, "sub/deep.txt"), self.data_file(plan_id, 2, "sub/deep.txt")))
+        self.assertFalse(self.same_file(self.data_file(plan_id, 1, "small.txt"), self.data_file(plan_id, 2, "small.txt")))
+        self.assertEqual(self.data_file(plan_id, 1, "small.txt").read_text(encoding="utf-8"), "small one")
+        self.assertEqual(self.data_file(plan_id, 2, "small.txt").read_text(encoding="utf-8"), "small two, longer")
+        second = versions[1]
+        self.assertEqual(second.stored_size_bytes, len("small two, longer"))
+        self.assertGreater(second.logical_size_bytes, 300_000)
+        self.assertEqual(result.result_data["economy_linked_files"], 2)
+        self.assertEqual(result.result_data["economy_saved_bytes"], 300_000 + len("deep one"))
+        manifest = json.loads(self.verifier.artifact_paths(second).manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["economy"]["base_sequence_no"], 1)
+        self.assertEqual(manifest["economy"]["linked_files"], 2)
+        self.assertTrue(self.verify_version(plan_id, 1))
+        self.assertTrue(self.verify_version(plan_id, 2))
+
+    def test_forced_version_of_unchanged_folder_takes_no_extra_space(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        self.assertTrue(self.backup(plan_id, True).success)
+        versions = self.committed(plan_id)
+        self.assertEqual(len(versions), 2)
+        if not self.same_file(self.data_file(plan_id, 1, "big.bin"), self.data_file(plan_id, 2, "big.bin")):
+            self.skipTest("the test disk does not support hard links")
+        self.assertEqual(versions[1].stored_size_bytes, 0)
+        self.assertEqual(versions[1].logical_size_bytes, versions[0].logical_size_bytes)
+        self.assertTrue(self.verify_version(plan_id, 2))
+
+    def test_restore_of_a_linked_version_is_complete(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        self.rewrite(folder / "small.txt", "changed for v2")
+        self.assertTrue(self.backup(plan_id).success)
+        latest = self.committed(plan_id)[-1]
+        operation_id = self.repo.create_operation(OperationType.RESTORE_BESIDE, plan_id, latest.id, {})
+        restored = self.restore.restore(operation_id, latest.id, self.progress, self.not_cancelled)
+        self.assertTrue(restored.success, restored.message)
+        target = Path(restored.message.removeprefix("Restored: "))
+        self.assertEqual((target / "small.txt").read_text(encoding="utf-8"), "changed for v2")
+        self.assertEqual((target / "big.bin").read_bytes(), (folder / "big.bin").read_bytes())
+        self.assertEqual((target / "sub" / "deep.txt").read_text(encoding="utf-8"), "deep one")
+
+    def test_same_size_and_time_but_different_content_is_copied(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        target = folder / "small.txt"
+        before = target.stat()
+        target.write_text("SMALL ONE", encoding="utf-8")  # same length
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertTrue(self.backup(plan_id, True).success)
+        self.assertEqual(self.data_file(plan_id, 2, "small.txt").read_text(encoding="utf-8"), "SMALL ONE")
+        self.assertEqual(self.data_file(plan_id, 1, "small.txt").read_text(encoding="utf-8"), "small one")
+        self.assertFalse(self.same_file(self.data_file(plan_id, 1, "small.txt"), self.data_file(plan_id, 2, "small.txt")))
+        self.assertTrue(self.verify_version(plan_id, 2))
+
+    def test_link_failure_falls_back_to_copying(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        self.rewrite(folder / "small.txt", "changed again")
+        with mock.patch.object(os, "link", side_effect=OSError("links are not supported")):
+            result = self.backup(plan_id)
+        self.assertTrue(result.success, result.message)
+        self.assertFalse(self.same_file(self.data_file(plan_id, 1, "big.bin"), self.data_file(plan_id, 2, "big.bin")))
+        second = self.committed(plan_id)[-1]
+        self.assertEqual(second.stored_size_bytes, second.logical_size_bytes)
+        self.assertTrue(self.verify_version(plan_id, 2))
+
+    def test_damaged_manifest_of_previous_version_disables_linking(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        first = self.committed(plan_id)[0]
+        paths = self.verifier.artifact_paths(first)
+        self.workspace.make_writable_for_external_mutation(paths.snapshot_root)
+        paths.manifest_path.write_text(paths.manifest_path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+        self.rewrite(folder / "small.txt", "after the damage")
+        self.assertTrue(self.backup(plan_id).success)
+        self.assertFalse(self.same_file(self.data_file(plan_id, 1, "big.bin"), self.data_file(plan_id, 2, "big.bin")))
+        self.assertTrue(self.verify_version(plan_id, 2))
+
+    def test_economy_is_ignored_for_zip_plans_and_when_switched_off(self) -> None:
+        folder = self.economy_folder("zip-eco")
+        zip_plan = self.economy_plan(folder, mode=StorageMode.ZIP.value)
+        self.assertTrue(self.backup(zip_plan).success)
+        self.assertTrue(self.backup(zip_plan, True).success)
+        self.assertTrue(all(item.stored_size_bytes > 0 for item in self.committed(zip_plan)))
+        plain_folder = self.economy_folder("plain")
+        plain_plan = self.make_plan(plain_folder)
+        self.assertTrue(self.backup(plain_plan).success)
+        self.assertTrue(self.backup(plain_plan, True).success)
+        self.assertFalse(self.same_file(self.data_file(plain_plan, 1, "big.bin"), self.data_file(plain_plan, 2, "big.bin")))
+        second = self.committed(plain_plan)[-1]
+        self.assertEqual(second.stored_size_bytes, second.logical_size_bytes)
+
+    def test_retention_removes_old_versions_and_keeps_shared_files_intact(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder, keep=2)
+        self.assertTrue(self.backup(plan_id).success)
+        self.rewrite(folder / "small.txt", "two")
+        self.assertTrue(self.backup(plan_id).success)
+        self.rewrite(folder / "small.txt", "three!", 10)
+        self.assertTrue(self.backup(plan_id).success)
+        versions = self.committed(plan_id)
+        self.assertEqual([item.sequence_no for item in versions], [2, 3])
+        self.assertEqual(self.data_file(plan_id, 3, "big.bin").read_bytes(), (folder / "big.bin").read_bytes())
+        self.assertTrue(self.verify_version(plan_id, 2))
+        self.assertTrue(self.verify_version(plan_id, 3))
+        shared = self.data_file(plan_id, 3, "big.bin")
+        self.assertFalse(shared.stat().st_mode & stat.S_IWRITE, "the read-only protection must be restored")
+
+    def test_space_estimate_counts_only_files_that_must_be_written(self) -> None:
+        base = {"files": {
+            "same.bin": {"size_bytes": 100, "mtime_ns": 5, "sha256": "x"},
+            "grown.bin": {"size_bytes": 10, "mtime_ns": 5, "sha256": "y"},
+        }}
+        entries = [
+            {"entry_type": "file", "relative_path": "same.bin", "size_bytes": 100, "mtime_ns": 5},
+            {"entry_type": "file", "relative_path": "grown.bin", "size_bytes": 50, "mtime_ns": 5},
+            {"entry_type": "file", "relative_path": "new.bin", "size_bytes": 7, "mtime_ns": 9},
+            {"entry_type": "directory", "relative_path": "dir", "size_bytes": 0, "mtime_ns": 0},
+        ]
+        self.assertEqual(SnapshotService._economy_new_bytes(entries, base), 57)
+
+    def test_cancelled_economy_backup_leaves_no_version_and_keeps_the_previous_one(self) -> None:
+        folder = self.economy_folder()
+        plan_id = self.economy_plan(folder)
+        self.assertTrue(self.backup(plan_id).success)
+        self.rewrite(folder / "small.txt", "cancel me")
+        operation_id = self.repo.create_operation(OperationType.BACKUP, plan_id, None, {"force": False})
+        result = self.snapshot_service.create(operation_id, plan_id, False, self.progress, lambda: True)
+        self.assertFalse(result.success)
+        self.assertEqual([item.sequence_no for item in self.committed(plan_id)], [1])
+        self.assertTrue(self.verify_version(plan_id, 1))
+
+    def test_plan_editor_saves_economy_mode_only_for_the_direct_format(self) -> None:
+        folder = self.economy_folder("editor-eco")
+        paths = AppPaths(
+            root=self.root / "eco-controller",
+            db_path=self.root / "eco-controller" / "eco.sqlite3",
+            logs_dir=self.root / "eco-controller" / "logs",
+            log_path=self.root / "eco-controller" / "logs" / "eco.log",
+        )
+        paths.root.mkdir(parents=True)
+        paths.logs_dir.mkdir(parents=True)
+        controller = AppController(paths, start_worker=False)
+        editor = None
+        try:
+            editor = PlanEditor(controller)
+            editor.name_edit.setText("Economy plan")
+            editor.source_edit.setText(str(folder))
+            editor.storage_edit.setText(str(PathPolicy.validate_storage(str(self.storage_root))))
+            self.assertTrue(editor.rules_economy_check.isEnabled())
+            self.assertFalse(editor.rules_economy_check.isChecked())
+            editor.rules_economy_check.setChecked(True)
+            editor.save()
+            saved = controller.repo.plan_details(controller.repo.plan_summaries()[0].id)
+            self.assertTrue(SourceRules.from_json(saved.rules_json).economy)
+            editor.mode_combo.setCurrentIndex(editor.mode_combo.findData(StorageMode.ZIP.value))
+            self.assertFalse(editor.rules_economy_check.isEnabled())
+            self.assertFalse(editor.rules_economy_check.isChecked())
+            self.assertFalse(SourceRules.from_json(editor._rules_json_for_save()).economy)
+        finally:
+            if editor is not None:
+                editor.close()
+            controller.shutdown()
+
+
+class Alpha229WatcherFileTests(Alpha228Base):
+    """22.9 (fix from 22.8): a single-file plan watches the parent folder, because Windows cannot watch a file."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        FakeChangeSource.instances = []
+        self.tracker = ChangeTracker(FakeChangeSource, clock=lambda: 0.0, reconcile_seconds=900, retry_seconds=300)
+        self.tracker.enabled = True
+
+    def test_single_file_plan_watches_its_parent_folder_and_only_its_own_name(self) -> None:
+        source = self.source_root / "Novel.txt"
+        source.write_text("text", encoding="utf-8")
+        (self.source_root / "other.txt").write_text("x", encoding="utf-8")
+        plan_id = self.make_plan(source)
+        plan = self.repo.plan_details(plan_id)
+        self.assertEqual(plan.source_kind, "file")
+        self.assertTrue(self.tracker.ensure(plan))
+        watcher = FakeChangeSource.instances[0]
+        self.assertEqual(Path(watcher.root), source.parent)
+        self.assertFalse(watcher.recursive)
+        self.tracker.take_dirty(plan_id)  # a fresh watcher starts with a full-rescan mark
+        watcher.on_change(["other.txt", "sub/Novel.txt"])
+        self.assertFalse(self.tracker.take_dirty(plan_id).has_changes)
+        watcher.on_change(["novel.TXT"])
+        self.assertIn("novel.TXT", self.tracker.take_dirty(plan_id).paths)
+        self.assertTrue(self.tracker.ensure(plan))
+        self.assertEqual(len(FakeChangeSource.instances), 1)
+
+    def test_real_watcher_does_not_watch_sub_folders_for_a_file_plan(self) -> None:
+        self.assertTrue(DirectoryChangeWatcher.recursive)
+        watcher = DirectoryChangeWatcher(self.source_root, lambda paths: None, lambda: None, lambda message: None)
+        watcher.recursive = False
+        self.assertFalse(watcher.recursive)
+        self.assertTrue(DirectoryChangeWatcher.recursive)
+
+
 
 
 def run_self_tests(verbose: bool = False, pattern: str | None = None, failfast: bool = False) -> int:

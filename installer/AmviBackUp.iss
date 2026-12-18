@@ -13,10 +13,10 @@
 #define AppIdValue "{{B3E1D6A2-5C7F-4E0B-9A41-7D2F8C6E1A55}"
 
 #ifndef AppVersionFull
-  #define AppVersionFull "22.0-beta"
+  #define AppVersionFull "1.0"
 #endif
 #ifndef AppVersionNumeric
-  #define AppVersionNumeric "22.0.0.0"
+  #define AppVersionNumeric "1.0.0.0"
 #endif
 #ifndef DistDir
   #define DistDir "generated\dist\AmviBackUp"
@@ -63,6 +63,7 @@ OutputBaseFilename={#AppName}-Setup-{#AppVersionFull}
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
+Source: "..\00_PLEASE_READ_author_needs_help.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
@@ -154,14 +155,30 @@ begin
     Result := Value;
 end;
 
-function IsUpgrade: Boolean;
+// AmviBackUp 1.0: numbering reset: 19.x-22.x betas are older than 1.0 even though their numbers are higher.
+function IsLegacyNumbering(): Boolean;
+begin
+  Result := (Trim(InstalledVersion) <> '') and (CompareVersions(InstalledVersion, '19.0.0.0') >= 0) and (CompareVersions('{#AppVersionNumeric}', '19.0.0.0') < 0);
+end;
+
+function IsUpgradeByNumber: Boolean;
 begin
   Result := (InstalledVersion <> '') and (CompareVersions(InstalledVersion, '{#AppVersionNumeric}') < 0);
 end;
 
-function IsDowngrade: Boolean;
+function IsUpgrade(): Boolean;
+begin
+  Result := IsUpgradeByNumber() or IsLegacyNumbering();
+end;
+
+function IsDowngradeByNumber: Boolean;
 begin
   Result := (InstalledVersion <> '') and (CompareVersions(InstalledVersion, '{#AppVersionNumeric}') > 0);
+end;
+
+function IsDowngrade(): Boolean;
+begin
+  Result := IsDowngradeByNumber() and not IsLegacyNumbering();
 end;
 
 function IsReinstall: Boolean;

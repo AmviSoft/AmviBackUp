@@ -1,0 +1,81 @@
+﻿==============================================================================
+  AmviBackUp - the author needs your help
+  AmviBackUp - автору нужна ваша помощь
+==============================================================================
+
+ENGLISH
+
+Hello! I am Maxim Dubkov (AmviMax), the author of AmviBackUp.
+
+AmviBackUp is free and open source (MIT License). It works exactly the same
+with or without this file - you can delete it at any time.
+
+I am in a difficult financial situation right now. Caring for my ill dog is a
+major personal expense, and voluntary support would help me with his treatment
+and day-to-day needs. If AmviBackUp has been useful to you, please consider a
+donation of any size. Donations are optional and do not unlock any features.
+This is personal support for the author, not a charity or a paid service.
+
+How to donate (also in the program: Support button):
+
+  * Tether (USDT), network: TRON (TRC-20)
+    TV28nSwhfjQvj64YoyVoDJvArguYaJJGbM
+
+  * TRON (TRX), network: TRON
+    TV28nSwhfjQvj64YoyVoDJvArguYaJJGbM
+
+  * Bitcoin (BTC), network: Bitcoin
+    bc1qyjulp8v79l3axhvfvr6ns4z7t26t73m5csm6au
+
+  * Ethereum (ETH), network: Ethereum
+    0x2E3491CeD3B1409E0d0Bf8c54Fd61Cd067172AAb
+
+
+Please check before you send:
+ - send only the listed asset and only through the listed network;
+ - USDT must be sent through the TRON network (TRC-20), not ERC-20 or BEP-20;
+ - compare the beginning and the end of the address in your wallet;
+ - transfers are irreversible, so a small test transfer is a good idea.
+
+Contacts:  amvimaxsoft@gmail.com   |   Telegram: @AmviMax   |   https://t.me/AmviMax
+
+Thank you for using AmviBackUp - and for any help.
+
+
+РУССКИЙ
+
+Здравствуйте! Меня зовут Максим Дубков (AmviMax), я автор AmviBackUp.
+
+AmviBackUp бесплатен и имеет открытый код (лицензия MIT). Программа работает
+точно так же с этим файлом и без него - его можно удалить в любой момент.
+
+Сейчас я в тяжёлой финансовой ситуации. Лечение и уход за моей больной собакой
+- крупная личная статья расходов, и добровольная поддержка очень помогла бы мне.
+Если AmviBackUp вам пригодился, пожалуйста, рассмотрите пожертвование в любом
+размере. Пожертвования добровольны и не открывают никаких функций. Это личная
+поддержка автора, а не благотворительный фонд и не платная услуга.
+
+Как помочь (то же самое есть в программе: кнопка «Поддержка»):
+
+  * Tether (USDT), сеть: TRON (TRC-20)
+    TV28nSwhfjQvj64YoyVoDJvArguYaJJGbM
+
+  * TRON (TRX), сеть: TRON
+    TV28nSwhfjQvj64YoyVoDJvArguYaJJGbM
+
+  * Bitcoin (BTC), сеть: Bitcoin
+    bc1qyjulp8v79l3axhvfvr6ns4z7t26t73m5csm6au
+
+  * Ethereum (ETH), сеть: Ethereum
+    0x2E3491CeD3B1409E0d0Bf8c54Fd61Cd067172AAb
+
+
+Пожалуйста, проверьте перед отправкой:
+ - отправляйте только указанный актив и только по указанной сети;
+ - USDT нужно отправлять по сети TRON (TRC-20), а не ERC-20 или BEP-20;
+ - сравните начало и конец адреса в своём кошельке;
+ - переводы необратимы, поэтому полезно сначала отправить небольшую сумму.
+
+Контакты:  amvimaxsoft@gmail.com   |   Telegram: @AmviMax   |   https://t.me/AmviMax
+
+Спасибо, что пользуетесь AmviBackUp, и спасибо за любую помощь.

@@ -19,6 +19,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -104,7 +105,7 @@ except Exception:
     pass
 
 APP_NAME = "AmviBackUp"
-APP_VERSION = "22.0-beta"
+APP_VERSION = "1.0"
 APP_AUTHOR = "Maxim Dubkov (AmviSoft)"
 APP_COPYRIGHT_YEAR = "2026"
 APP_COPYRIGHT = f"\u00a9 {APP_COPYRIGHT_YEAR} {APP_AUTHOR}"
@@ -121,17 +122,33 @@ RESTORE_USER_ERROR_CODES = frozenset({
     "RESTORE_DESTINATION_MISSING",
     "RESTORE_NOTHING_SELECTED",
     "RESTORE_FOLDER_ONLY",
+    "RESTORE_REPLACED_FOLDER_INVALID",
+    "RESTORE_REPLACED_NO_SPACE",
+    "RESTORE_FOLDER_BUSY",
+    "RESTORE_SOURCE_PARENT_MISSING",
 })
+SETTING_REPLACED_FOLDER = "restore.replaced_folder"
+SETTING_HIDE_RESTORE_RESULT = "ui.restore_result_hide"
+SETTING_FIRST_RUN_WIZARD_SHOWN = "ui.first_run_wizard_shown"
+SETTING_CHART_COLLAPSED = "ui.chart_collapsed"
+SETTING_UI_ZOOM = "ui.zoom_percent"
+ZOOM_MIN = 70
+ZOOM_MAX = 160
+ZOOM_STEP = 10
+ZOOM_DEFAULT = 100
+BATCH_REFRESH_MS = 400
+ZOOM_APPLY_DELAY_MS = 160
+PROGRESS_REVEAL_MS = 350
+REPLACED_FOLDER_NAME = "AmviBackUp replaced"
+REPLACED_SPACE_RESERVE_BYTES = 64 * 1024 * 1024
 INSTALLER_MUTEX_NAME = "AmviBackUpAppMutex"
 INSTALLER_LANGUAGE_FILE = "installer-language.txt"
 SUPPORT_FIRST_RUN_FILE = "support-first-run.txt"
 SETTING_SUPPORT_FIRST_RUN_PENDING = "ui.support_first_run_pending"
 SETTING_SUPPORT_FIRST_RUN_SHOWN = "ui.support_first_run_shown"
-DB_SCHEMA_VERSION = 13
+DB_SCHEMA_VERSION = 14
 DEFAULT_KEEP_LAST_N = 5
 MIN_KEEP_LAST_N = 1
-BACKUP_DEFER_DELAY_MS = 250
-BACKUP_DEFER_MAX_ATTEMPTS = 40
 MAX_KEEP_LAST_N = 1000
 RETENTION_MODE_COUNT = "count"
 RETENTION_MODE_TIME = "time"
@@ -338,6 +355,7 @@ class OperationType(str, Enum):
     LIST_SNAPSHOT_FILES = "list_snapshot_files"
     RUNTIME_TICK = "runtime_tick"
     REFRESH_HEALTH = "refresh_health"
+    VERSION_STATS = "version_stats"
 
 
 class TriggerReason(str, Enum):
@@ -769,6 +787,7 @@ class PlanDetails:
     retention_weekly: int = 0
     retention_monthly: int = 0
     change_threshold_bytes: int = 0
+    rules_json: str = ""
 
 
 @dataclass(frozen=True)
@@ -840,6 +859,7 @@ class SnapshotInfo:
     source_kind: str = ""
     plan_state: str = ""
     storage_path: str = ""
+    skipped_files: int = 0
 
 
 @dataclass
@@ -1488,10 +1508,21 @@ class I18nService:
                 path=result.destination_path or "",
             )
         if result.result_code == "RESTORE_REPLACE_SUCCEEDED":
+            if not result.destination_path:
+                return self.tr("operation.restore_succeeded")
             return self.tr(
                 "operation.replace_file_succeeded",
                 path=result.destination_path or "",
             )
+        partial_key = "operation.backup_created_partial"  # added by patch_languages_22_8.py; English fallback below
+        if (
+            result.result_code == "BACKUP_CREATED"
+            and (result.result_data or {}).get("skipped_files")
+        ):
+            skipped = int((result.result_data or {})["skipped_files"])
+            if self.has_key(partial_key):
+                return self.tr(partial_key, count=skipped)
+            return f"Version created. {skipped} file(s) were in use or not accessible and were skipped."
         if result.result_code in success_keys:
             return self.tr(success_keys[result.result_code])
 
@@ -1541,6 +1572,20 @@ def fmt_size(value: int) -> str:
             return f"{int(size)} {unit}" if index == 0 else f"{size:.1f} {unit}"
         size /= 1024
     return f"{size:.1f} {units[-1]}"
+
+
+def tr_or(controller: Any, key: str, default: str, **values: Any) -> str:
+    """Interface text with an English fallback, so a dictionary that is not updated yet never breaks a window."""
+    try:
+        i18n = controller.i18n
+        if i18n.has_key(key):
+            return i18n.tr(key, **values)
+    except Exception:
+        logging.debug("Missing interface text %s", key, exc_info=True)
+    try:
+        return default.format(**values) if values else default
+    except (KeyError, ValueError, IndexError):
+        return default
 
 
 def validate_local_time_text(value: str | None) -> str | None:
@@ -1671,8 +1716,73 @@ def source_metadata_fingerprint(
     return source_metadata_scan(source)[0]
 
 
+def _walk_source_metadata(
+    root: Path,
+    source_filter: "SourceFilter | None",
+    entries: list[dict[str, Any]],
+) -> None:
+    """Iterative scandir walk. Sizes and times come with the directory listing, so on Windows a file
+    costs no extra system call. Links and junctions are not followed; unreadable subfolders are skipped."""
+    stack: list[tuple[str, str]] = [(str(root), "")]
+    first = True
+    while stack:
+        directory, prefix = stack.pop()
+        try:
+            with os.scandir(directory) as iterator:
+                children = list(iterator)
+        except OSError:
+            if first:
+                raise
+            continue
+        first = False
+        for child in children:
+            relative = prefix + child.name
+            try:
+                if child.is_symlink():
+                    continue
+                is_dir = child.is_dir(follow_symlinks=False)
+                if is_dir and getattr(child, "is_junction", lambda: False)():
+                    continue
+            except OSError:
+                continue
+            if is_dir:
+                if source_filter is not None and source_filter.matches(relative, True):
+                    continue
+                # A folder's own timestamp is not part of the fingerprint: it changes only when entries are added,
+                # removed or renamed, and the file list already shows that. On Windows the listing can hand out a
+                # stale folder time, which made two scans of an untouched folder differ.
+                entries.append(
+                    {"relative_path": relative, "entry_type": "directory",
+                     "size_bytes": 0, "mtime_ns": 0}
+                )
+                stack.append((child.path, relative + "/"))
+                continue
+            if source_filter is not None and source_filter.matches(relative, False):
+                continue
+            try:
+                info = child.stat(follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise AppError(
+                    "SOURCE_CHANGED_DURING_SCAN",
+                    "The source changed during the polling scan.",
+                    str(exc),
+                ) from exc
+            except PermissionError:
+                entries.append(
+                    {"relative_path": relative, "entry_type": "file", "size_bytes": -1, "mtime_ns": 0}
+                )
+                continue
+            if source_filter is not None and source_filter.skip_offline and source_filter.is_offline(info):
+                continue
+            entries.append(
+                {"relative_path": relative, "entry_type": "file",
+                 "size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns}
+            )
+
+
 def source_metadata_scan(
     source: SourceDescriptor,
+    source_filter: "SourceFilter | None" = None,
 ) -> tuple[str, int]:
     """Returns a deterministic metadata fingerprint without reading file content.
 
@@ -1693,70 +1803,7 @@ def source_metadata_scan(
                 }
             )
         else:
-            for directory, directories, files in os.walk(
-                source.path,
-                followlinks=False,
-            ):
-                root = Path(directory)
-
-                directories[:] = sorted(
-                    [
-                        name
-                        for name in directories
-                        if not (root / name).is_symlink()
-                    ],
-                    key=str.casefold,
-                )
-
-                for name in directories:
-                    path = root / name
-                    try:
-                        stat_result = path.stat()
-                    except (FileNotFoundError, PermissionError):
-                        continue
-
-                    entries.append(
-                        {
-                            "relative_path": path.relative_to(
-                                source.path
-                            ).as_posix(),
-                            "entry_type": "directory",
-                            "size_bytes": 0,
-                            "mtime_ns": stat_result.st_mtime_ns,
-                        }
-                    )
-
-                for name in sorted(files, key=str.casefold):
-                    path = root / name
-
-                    if path.is_symlink():
-                        continue
-
-                    try:
-                        stat_result = path.stat()
-                    except FileNotFoundError as exc:
-                        raise AppError(
-                            "SOURCE_CHANGED_DURING_SCAN",
-                            "The source changed during the polling scan.",
-                            str(exc),
-                        ) from exc
-                    except PermissionError as exc:
-                        raise AppError(
-                            "SOURCE_ACCESS_DENIED",
-                            "No access to the source file.",
-                            str(exc),
-                        ) from exc
-
-                    entries.append(
-                        {
-                            "relative_path": path.relative_to(
-                                source.path
-                            ).as_posix(),
-                            "entry_type": "file",
-                            "size_bytes": stat_result.st_size,
-                            "mtime_ns": stat_result.st_mtime_ns,
-                        }
-                    )
+            _walk_source_metadata(source.path, source_filter, entries)
     except FileNotFoundError as exc:
         raise AppError(
             "SOURCE_NOT_FOUND",
@@ -1789,7 +1836,7 @@ def source_metadata_scan(
     }
 
     total_bytes = sum(
-        int(item["size_bytes"]) for item in entries if item["entry_type"] == "file"
+        max(0, int(item["size_bytes"])) for item in entries if item["entry_type"] == "file"
     )
     digest = sha256_bytes(
         json.dumps(
@@ -2310,6 +2357,11 @@ class Database:
                     "ADD COLUMN last_source_scan_fingerprint TEXT NOT NULL DEFAULT ''"
                 )
 
+            if "rules_json" not in self.columns(conn, "BackupPlans"):
+                conn.execute("ALTER TABLE BackupPlans ADD COLUMN rules_json TEXT NOT NULL DEFAULT ''")
+            if "skipped_files" not in self.columns(conn, "Snapshots"):
+                conn.execute("ALTER TABLE Snapshots ADD COLUMN skipped_files INTEGER NOT NULL DEFAULT 0")
+
             issues_schema = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type='table' AND name='Issues'"
             ).fetchone()
@@ -2567,10 +2619,11 @@ class Database:
                 "pending_trigger_mask",
                 "pending_trigger_since_utc_ms",
                 "last_source_scan_fingerprint",
+                "rules_json",
             },
             "Snapshots": {
                 "id", "plan_id", "operation_id", "sequence_no", "state", "storage_mode",
-                "source_fingerprint", "manifest_sha256",
+                "source_fingerprint", "manifest_sha256", "skipped_files",
             },
             "Operations": {"id", "type", "state", "plan_id", "payload_json"},
             "Issues": {
@@ -2666,6 +2719,7 @@ class Repository:
             int(row["retention_weekly"]),
             int(row["retention_monthly"]),
             int(row["change_threshold_bytes"]),
+            (row["rules_json"] or "") if "rules_json" in row.keys() else "",
         )
 
     @staticmethod
@@ -2694,6 +2748,7 @@ class Repository:
             row["source_kind"] if "source_kind" in keys else "",
             row["plan_state"] if "plan_state" in keys else "",
             row["storage_path"] if "storage_path" in keys else "",
+            int(row["skipped_files"] or 0) if "skipped_files" in keys else 0,
         )
 
     @staticmethod
@@ -3032,6 +3087,28 @@ class Repository:
             "UPDATE BackupPlans SET change_threshold_bytes=? WHERE id=?",
             (int(policy.change_threshold_bytes), plan_id),
         )
+
+    def set_plan_rules(self, plan_id: str, rules_json: str) -> None:
+        """Stores the file selection rules of a folder plan ('' removes them)."""
+        normalized = SourceRules.from_json(rules_json).to_json()
+        with self.db.transaction() as conn:
+            row = conn.execute(
+                "SELECT state, rules_json FROM BackupPlans WHERE id=?", (plan_id,)
+            ).fetchone()
+            if not row:
+                raise AppError("PLAN_NOT_FOUND", "Plan not found.")
+            if row["state"] == PlanState.ARCHIVED.value:
+                raise AppError("PLAN_ARCHIVED", "An archived plan cannot be changed.")
+            if (row["rules_json"] or "") == normalized:
+                return
+            conn.execute(
+                "UPDATE BackupPlans SET rules_json=?, last_source_scan_fingerprint='', updated_at_utc_ms=? WHERE id=?",
+                (normalized, utc_ms(), plan_id),
+            )
+            self.activity(
+                "info", "PLAN_RULES_CHANGED", "The file selection rules were changed.", plan_id,
+                details={"rules": SourceRules.from_json(normalized).fingerprint()}, conn=conn,
+            )
 
     def create_plan(
         self,
@@ -3471,6 +3548,11 @@ class Repository:
         protected: set[str] = {item.id for item in snapshots if item.pinned}
         if snapshots:
             protected.add(snapshots[0].id)
+            # A version that left files out must never push out the newest complete one.
+            if snapshots[0].skipped_files:
+                newest_complete = next((item for item in snapshots if not item.skipped_files), None)
+                if newest_complete is not None:
+                    protected.add(newest_complete.id)
 
         count_candidates: list[SnapshotInfo] | None = None
         if normalized.mode == RETENTION_MODE_COUNT:
@@ -4182,8 +4264,9 @@ class Repository:
         plan_id: str | None,
         snapshot_id: str | None,
         payload: dict[str, Any],
+        operation_id: str | None = None,
     ) -> str:
-        operation_id = str(uuid.uuid4())
+        operation_id = operation_id or str(uuid.uuid4())
         with self.db.transaction() as conn:
             conn.execute(
                 """INSERT INTO Operations
@@ -4335,12 +4418,13 @@ class Repository:
         count: int,
         fingerprint: str,
         manifest_hash: str,
+        skipped_files: int = 0,
     ) -> None:
         with self.db.transaction() as conn:
             conn.execute(
                 """UPDATE Snapshots SET state='committed', logical_size_bytes=?, stored_size_bytes=?,
-                file_count=?, source_fingerprint=?, manifest_sha256=? WHERE id=?""",
-                (logical, stored, count, fingerprint, manifest_hash, snapshot_id),
+                file_count=?, source_fingerprint=?, manifest_sha256=?, skipped_files=? WHERE id=?""",
+                (logical, stored, count, fingerprint, manifest_hash, int(skipped_files), snapshot_id),
             )
             conn.execute(
                 "UPDATE BackupPlans SET last_success_snapshot_id=?, updated_at_utc_ms=? WHERE id=?",
@@ -5037,6 +5121,706 @@ class StorageService:
         return snapshot_root
 
 
+# ======================================================================================
+# 22.8: file selection rules, locked-file policy and live change tracking
+# ======================================================================================
+RULES_FORMAT_VERSION = 1
+MAX_RULE_PATTERNS = 500
+MAX_RULE_PATTERN_LENGTH = 300
+RECOMMENDED_EXCLUDE_PATTERNS = (
+    "~$*", ".~lock.*#", "*.tmp", "*.temp", "*.part", "*.crdownload", "*.swp",
+    "Thumbs.db", "desktop.ini", ".DS_Store", "$RECYCLE.BIN/", "System Volume Information/",
+)
+FILE_ATTRIBUTE_OFFLINE = 0x1000
+FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000
+OFFLINE_FILE_ATTRIBUTES = (
+    FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+)
+LOCKED_FILE_RETRY_DELAYS = (1.0, 2.0)
+LOCKED_FILE_RETRY_BUDGET_SECONDS = 20.0
+MAX_SKIPPED_FILES_RECORDED = 200
+WATCHER_RECONCILE_SECONDS = 900
+WATCHER_RETRY_SECONDS = 300
+WATCHER_MAX_DIRTY_PATHS = 10000
+
+
+@dataclass(frozen=True)
+class SourceRules:
+    """What a folder plan leaves out. Stored as JSON in BackupPlans.rules_json ('' = copy everything)."""
+
+    preset: bool = False
+    patterns: tuple[str, ...] = ()
+    skip_offline: bool = False
+    skip_locked: bool = False
+    economy: bool = False  # 22.9: unchanged files of a direct-mode folder plan are hard-linked to the previous version
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.preset or self.patterns or self.skip_offline or self.skip_locked or self.economy)
+
+    @property
+    def filters_files(self) -> bool:
+        return bool(self.preset or self.patterns or self.skip_offline)
+
+    @staticmethod
+    def parse_patterns(text: str) -> tuple[str, ...]:
+        lines: list[str] = []
+        for raw in str(text or "").replace("\r", "\n").split("\n"):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if len(line) > MAX_RULE_PATTERN_LENGTH:
+                raise AppError("RULES_INVALID", "A selection rule is too long.")
+            lines.append(line)
+        if len(lines) > MAX_RULE_PATTERNS:
+            raise AppError("RULES_INVALID", "There are too many selection rules.")
+        return tuple(lines)
+
+    @classmethod
+    def from_text(cls, patterns_text: str, preset: bool, skip_offline: bool, skip_locked: bool,
+                  economy: bool = False) -> "SourceRules":
+        return cls(bool(preset), cls.parse_patterns(patterns_text), bool(skip_offline), bool(skip_locked),
+                   bool(economy))
+
+    @classmethod
+    def from_json(cls, text: str | None) -> "SourceRules":
+        if not text:
+            return cls()
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return cls()
+        if not isinstance(data, dict):
+            return cls()
+        raw = data.get("patterns", [])
+        patterns: tuple[str, ...] = ()
+        if isinstance(raw, list):
+            patterns = tuple(
+                str(item).strip()[:MAX_RULE_PATTERN_LENGTH]
+                for item in raw[:MAX_RULE_PATTERNS]
+                if str(item).strip()
+            )
+        return cls(
+            bool(data.get("preset")), patterns,
+            bool(data.get("skip_offline")), bool(data.get("skip_locked")),
+            bool(data.get("economy")),
+        )
+
+    def to_json(self) -> str:
+        if self.is_empty:
+            return ""
+        data: dict[str, Any] = {
+            "v": RULES_FORMAT_VERSION,
+            "preset": self.preset,
+            "patterns": list(self.patterns),
+            "skip_offline": self.skip_offline,
+            "skip_locked": self.skip_locked,
+        }
+        if self.economy:  # written only when on, so older rule texts stay byte-identical
+            data["economy"] = True
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+    def patterns_text(self) -> str:
+        return "\n".join(self.patterns)
+
+    def effective_patterns(self) -> tuple[str, ...]:
+        return (RECOMMENDED_EXCLUDE_PATTERNS if self.preset else ()) + self.patterns
+
+    def fingerprint(self) -> str:
+        if self.is_empty:
+            return ""
+        return sha256_bytes(self.to_json().encode("utf-8"))[:16]
+
+
+def same_volume(source_text: str, storage_text: str) -> bool:
+    """True when both locations are on the same drive (volume). Used only for a warning; never raises."""
+    def volume(text: str) -> int | None:
+        value = str(text or "").strip()
+        if not value:
+            return None
+        path = Path(value)
+        if not path.is_absolute():
+            return None
+        while not path.exists():
+            if path.parent == path:
+                return None
+            path = path.parent
+        return os.stat(path).st_dev
+
+    try:
+        first, second = volume(source_text), volume(storage_text)
+    except (OSError, ValueError):
+        return False
+    return first not in (None, 0) and first == second
+
+
+def default_plan_rules_json(source_text: str) -> str:
+    """Rules for a new plan made in the interface: folders get the recommended set, files get none."""
+    try:
+        if Path(str(source_text).strip()).is_dir():
+            return SourceRules(preset=True, skip_offline=True, skip_locked=True).to_json()
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def _glob_to_regex(glob: str) -> str:
+    out: list[str] = []
+    index = 0
+    size = len(glob)
+    while index < size:
+        char = glob[index]
+        if char == "*":
+            if glob.startswith("**", index):
+                after = index + 2
+                if after < size and glob[after] == "/":
+                    out.append("(?:.*/)?")
+                    index = after + 1
+                else:
+                    out.append(".*")
+                    index = after
+                continue
+            out.append("[^/]*")
+        elif char == "?":
+            out.append("[^/]")
+        else:
+            out.append(re.escape(char))
+        index += 1
+    return "".join(out)
+
+
+@dataclass(frozen=True)
+class _CompiledRule:
+    regex: Any
+    negate: bool
+    dir_only: bool
+
+
+def _compile_rule(line: str) -> "_CompiledRule | None":
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return None
+    negate = text.startswith("!")
+    if negate:
+        text = text[1:].strip()
+    text = text.replace("\\", "/")
+    dir_only = text.endswith("/")
+    anchored = text.startswith("/")
+    text = text.strip("/")
+    if not text:
+        return None
+    if "/" in text:
+        anchored = True
+    prefix = "" if anchored else "(?:.*/)?"
+    return _CompiledRule(re.compile("^" + prefix + _glob_to_regex(text) + "$", re.IGNORECASE), negate, dir_only)
+
+
+class SourceFilter:
+    """Decides which files and folders of a folder plan are copied. The last matching rule wins;
+    when a folder is excluded, nothing inside it is looked at (as in gitignore)."""
+
+    def __init__(self, rules: SourceRules) -> None:
+        self.rules = rules
+        self._compiled = tuple(
+            rule for rule in (_compile_rule(item) for item in rules.effective_patterns()) if rule is not None
+        )
+        self.skip_offline = rules.skip_offline
+        self.stats: dict[str, int] = {}
+        self.examples: list[str] = []
+        self.begin_scan()
+
+    @classmethod
+    def for_plan(cls, plan: Any) -> "SourceFilter | None":
+        if getattr(plan, "source_kind", "") != SourceKind.FOLDER.value:
+            return None
+        rules = SourceRules.from_json(getattr(plan, "rules_json", ""))
+        return cls(rules) if rules.filters_files else None
+
+    def begin_scan(self) -> None:
+        self.stats = {"excluded_files": 0, "excluded_dirs": 0, "excluded_bytes": 0, "offline_files": 0}
+        self.examples = []
+
+    def matches(self, relative: str, is_dir: bool) -> bool:
+        excluded = False
+        for rule in self._compiled:
+            if rule.dir_only and not is_dir:
+                continue
+            if rule.regex.match(relative):
+                excluded = not rule.negate
+        return excluded
+
+    def _note(self, text: str) -> None:
+        if len(self.examples) < 20:
+            self.examples.append(text)
+
+    @staticmethod
+    def is_offline(stat_result: Any) -> bool:
+        return bool(int(getattr(stat_result, "st_file_attributes", 0) or 0) & OFFLINE_FILE_ATTRIBUTES)
+
+    def excludes_dir(self, relative: str) -> bool:
+        if self.matches(relative, True):
+            self.stats["excluded_dirs"] += 1
+            self._note(relative + "/")
+            return True
+        return False
+
+    def excludes_file(self, relative: str, stat_result: Any = None) -> bool:
+        size = int(getattr(stat_result, "st_size", 0) or 0) if stat_result is not None else 0
+        if self.matches(relative, False):
+            self.stats["excluded_files"] += 1
+            self.stats["excluded_bytes"] += size
+            self._note(relative)
+            return True
+        if self.skip_offline and stat_result is not None and self.is_offline(stat_result):
+            self.stats["offline_files"] += 1
+            self._note(relative)
+            return True
+        return False
+
+    def path_excluded(self, relative: str, is_dir: bool = False) -> bool:
+        """Pure check for a path (parents included); it does not touch the counters."""
+        parts = [part for part in relative.replace("\\", "/").split("/") if part]
+        for index in range(1, len(parts)):
+            if self.matches("/".join(parts[:index]), True):
+                return True
+        return bool(parts) and self.matches("/".join(parts), is_dir)
+
+    def summary(self) -> dict[str, Any]:
+        return {"rules": self.rules.fingerprint(), **self.stats, "examples": list(self.examples)}
+
+    def excluded_roots(self, root: Path, cancelled: Callable[[], bool] | None = None) -> list[tuple[str, str]]:
+        """Top-most excluded entries of a live folder: (relative path, 'rule' | 'offline')."""
+        found: list[tuple[str, str]] = []
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            if cancelled is not None and cancelled():
+                raise CancelledError()
+            base = Path(directory)
+            kept: list[str] = []
+            for name in dirs:
+                path = base / name
+                if path.is_symlink():
+                    continue
+                relative = path.relative_to(root).as_posix()
+                if self.matches(relative, True):
+                    found.append((relative, "rule"))
+                else:
+                    kept.append(name)
+            dirs[:] = kept
+            for name in files:
+                path = base / name
+                relative = path.relative_to(root).as_posix()
+                if self.matches(relative, False):
+                    found.append((relative, "rule"))
+                elif self.skip_offline:
+                    try:
+                        info = os.lstat(path)
+                    except OSError:
+                        continue
+                    if self.is_offline(info):
+                        found.append((relative, "offline"))
+        return found
+
+
+class LockedFileSkipper:
+    """Per-file policy for busy files: wait a little, then leave the file out and remember it."""
+
+    def __init__(
+        self,
+        cancelled: Callable[[], bool],
+        delays: tuple[float, ...] = LOCKED_FILE_RETRY_DELAYS,
+        budget_seconds: float = LOCKED_FILE_RETRY_BUDGET_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.cancelled = cancelled
+        self.delays = tuple(delays)
+        self.budget_seconds = float(budget_seconds)
+        self.sleep = sleep
+        self.skipped: list[dict[str, str]] = []
+        self.skipped_total = 0
+        self._spent = 0.0
+
+    def reset(self) -> None:
+        self.skipped = []
+        self.skipped_total = 0
+
+    def _wait(self, seconds: float) -> None:
+        remaining = float(seconds)
+        while remaining > 0:
+            if self.cancelled():
+                raise CancelledError()
+            step = min(0.25, remaining)
+            self.sleep(step)
+            remaining -= step
+        self._spent += float(seconds)
+
+    def should_skip(self, entry: dict[str, Any]) -> bool:
+        path = entry["source_path"]
+        attempt = 0
+        while True:
+            if self.cancelled():
+                raise CancelledError()
+            try:
+                with path.open("rb"):
+                    return False
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                locked = retryable_source_read(exc)
+                if locked and attempt < len(self.delays) and self._spent < self.budget_seconds:
+                    delay = self.delays[attempt]
+                    attempt += 1
+                    self._wait(delay)
+                    continue
+                self.skipped_total += 1
+                if len(self.skipped) < MAX_SKIPPED_FILES_RECORDED:
+                    self.skipped.append(
+                        {"relative_path": str(entry["relative_path"]),
+                         "reason": "locked" if locked else "access_denied"}
+                    )
+                return True
+
+
+def parse_directory_changes(buffer: bytes) -> list[tuple[int, str]]:
+    """Decodes a FILE_NOTIFY_INFORMATION list returned by ReadDirectoryChangesW."""
+    result: list[tuple[int, str]] = []
+    offset = 0
+    size = len(buffer)
+    while offset + 12 <= size:
+        next_offset, action, name_length = struct.unpack_from("<III", buffer, offset)
+        end = offset + 12 + name_length
+        if end > size:
+            break
+        result.append((action, buffer[offset + 12:end].decode("utf-16-le", "replace")))
+        if next_offset == 0:
+            break
+        offset += next_offset
+    return result
+
+
+class DirectoryChangeWatcher:
+    """Windows change notifications for one folder tree (ReadDirectoryChangesW, no administrator rights).
+    One blocking thread per watched folder. Any failure is reported through on_failure, never raised."""
+
+    FILE_LIST_DIRECTORY = 0x0001
+    SHARE_ALL = 0x00000007
+    OPEN_EXISTING = 3
+    FLAG_BACKUP_SEMANTICS = 0x02000000
+    NOTIFY_FILTER = 0x00000001 | 0x00000002 | 0x00000008 | 0x00000010 | 0x00000040
+    ERROR_NOTIFY_ENUM_DIR = 1022
+    ERROR_OPERATION_ABORTED = 995
+    BUFFER_BYTES = 64 * 1024
+    recursive = True  # a single-file plan watches only its parent folder, without sub-folders
+
+    def __init__(
+        self,
+        root: Path,
+        on_change: Callable[[list[str]], None],
+        on_overflow: Callable[[], None],
+        on_failure: Callable[[str], None],
+    ) -> None:
+        self.root = Path(root)
+        self._on_change = on_change
+        self._on_overflow = on_overflow
+        self._on_failure = on_failure
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._handle: Any = None
+        self._kernel32: Any = None
+
+    @staticmethod
+    def supported() -> bool:
+        return os.name == "nt"
+
+    def start(self) -> bool:
+        if not self.supported():
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.ReadDirectoryChangesW.argtypes = [
+                wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID, wintypes.LPVOID,
+            ]
+            kernel32.ReadDirectoryChangesW.restype = wintypes.BOOL
+            kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+            kernel32.CancelIoEx.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            handle = kernel32.CreateFileW(
+                str(self.root), self.FILE_LIST_DIRECTORY, self.SHARE_ALL, None,
+                self.OPEN_EXISTING, self.FLAG_BACKUP_SEMANTICS, None,
+            )
+            invalid = ctypes.c_void_p(-1).value
+            if handle in (None, 0, invalid):
+                return False
+            self._kernel32 = kernel32
+            self._handle = handle
+            self._thread = threading.Thread(
+                target=self._run, args=(ctypes, wintypes), name="AmviChangeWatcher", daemon=True,
+            )
+            self._thread.start()
+            return True
+        except Exception:
+            logging.warning("Change notifications could not be started for %s", self.root, exc_info=True)
+            self._close_handle()
+            return False
+
+    def _close_handle(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle is not None and self._kernel32 is not None:
+            try:
+                self._kernel32.CloseHandle(handle)
+            except Exception:
+                logging.debug("CloseHandle failed", exc_info=True)
+
+    def _run(self, ctypes_module: Any, wintypes_module: Any) -> None:
+        kernel32 = self._kernel32
+        handle = self._handle
+        buffer = ctypes_module.create_string_buffer(self.BUFFER_BYTES)
+        returned = wintypes_module.DWORD(0)
+        try:
+            while not self._stop.is_set():
+                ok = kernel32.ReadDirectoryChangesW(
+                    handle, buffer, self.BUFFER_BYTES, bool(self.recursive), self.NOTIFY_FILTER,
+                    ctypes_module.byref(returned), None, None,
+                )
+                if self._stop.is_set():
+                    break
+                if not ok:
+                    error = ctypes_module.get_last_error()
+                    if error == self.ERROR_OPERATION_ABORTED:
+                        break
+                    if error == self.ERROR_NOTIFY_ENUM_DIR:
+                        self._on_overflow()
+                        continue
+                    self._on_failure(f"ReadDirectoryChangesW failed ({error})")
+                    break
+                count = int(returned.value)
+                if count <= 0:
+                    self._on_overflow()
+                    continue
+                paths = [
+                    name.replace("\\", "/")
+                    for _action, name in parse_directory_changes(buffer.raw[:count])
+                ]
+                if paths:
+                    self._on_change(paths)
+        except Exception as exc:
+            if not self._stop.is_set():
+                self._on_failure(f"{type(exc).__name__}: {exc}")
+        finally:
+            self._close_handle()
+
+    def stop(self) -> None:
+        self._stop.set()
+        handle = self._handle
+        if handle is not None and self._kernel32 is not None:
+            try:
+                self._kernel32.CancelIoEx(handle, None)
+            except Exception:
+                logging.debug("CancelIoEx failed", exc_info=True)
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        if thread is None or not thread.is_alive():
+            self._close_handle()
+
+    @property
+    def alive(self) -> bool:
+        return bool(self._thread is not None and self._thread.is_alive())
+
+
+@dataclass
+class DirtyState:
+    paths: set[str] = field(default_factory=set)
+    overflow: bool = False
+
+    @property
+    def has_changes(self) -> bool:
+        return bool(self.paths) or self.overflow
+
+
+class _TrackedPlan:
+    def __init__(self, root: str, rules_key: str, source_filter: "SourceFilter | None",
+                 source: str | None = None, file_name: str | None = None) -> None:
+        # ``root`` is the watched folder. For a single-file plan it is the file's parent folder (Windows cannot
+        # watch a file itself) and ``file_name`` limits the events to that file.
+        self.root = root
+        self.source = source if source is not None else root
+        self.file_name = file_name.casefold() if file_name else None
+        self.rules_key = rules_key
+        self.filter = source_filter
+        self.lock = threading.Lock()
+        self.dirty = DirtyState()
+        self.watcher: Any = None
+        self.failed_at: float | None = None
+        self.last_reconcile: float | None = None
+
+    def on_change(self, paths: list[str]) -> None:
+        with self.lock:
+            for path in paths:
+                if self.file_name is not None and path.replace("\\", "/").casefold() != self.file_name:
+                    continue
+                if self.filter is not None and self.filter.path_excluded(path):
+                    continue
+                if len(self.dirty.paths) >= WATCHER_MAX_DIRTY_PATHS:
+                    self.dirty.overflow = True
+                    break
+                self.dirty.paths.add(path)
+
+    def on_overflow(self) -> None:
+        with self.lock:
+            self.dirty.overflow = True
+
+    def on_failure(self, message: str, clock: Callable[[], float]) -> None:
+        logging.warning("Change notifications stopped for %s: %s", self.root, message)
+        with self.lock:
+            self.failed_at = clock()
+
+
+class ChangeTracker:
+    """One live watcher per automatic plan. While a watcher is healthy the plan is not scanned
+    on every poll; a scan happens only after a change was seen, and once in a while as a safety net."""
+
+    def __init__(
+        self,
+        watcher_factory: Callable[..., Any] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        reconcile_seconds: float = WATCHER_RECONCILE_SECONDS,
+        retry_seconds: float = WATCHER_RETRY_SECONDS,
+    ) -> None:
+        self.enabled = False
+        self._factory = watcher_factory
+        self._clock = clock
+        self.reconcile_seconds = float(reconcile_seconds)
+        self.retry_seconds = float(retry_seconds)
+        self._plans: dict[str, _TrackedPlan] = {}
+        self._lock = threading.RLock()
+
+    def _make_watcher(self, entry: _TrackedPlan) -> Any:
+        factory = self._factory
+        if factory is None:
+            if not DirectoryChangeWatcher.supported():
+                return None
+            factory = DirectoryChangeWatcher
+        watcher = factory(
+            Path(entry.root), entry.on_change, entry.on_overflow,
+            lambda message, _entry=entry: _entry.on_failure(message, self._clock),
+        )
+        if entry.file_name is not None:
+            try:
+                watcher.recursive = False
+            except AttributeError:
+                logging.debug("Watcher does not accept the recursive flag", exc_info=True)
+        return watcher
+
+    def ensure(self, plan: Any) -> bool:
+        """Makes sure a watcher runs for the plan. Returns True when live watching is active."""
+        if not self.enabled:
+            return False
+        rules = SourceRules.from_json(getattr(plan, "rules_json", ""))
+        rules_key = rules.fingerprint()
+        with self._lock:
+            entry = self._plans.get(plan.id)
+            if entry is not None and (entry.source != plan.source_path or entry.rules_key != rules_key):
+                self._stop_entry(entry)
+                entry = None
+                self._plans.pop(plan.id, None)
+            if entry is None:
+                if getattr(plan, "source_kind", "") == SourceKind.FILE.value:
+                    source_path = Path(plan.source_path)
+                    entry = _TrackedPlan(str(source_path.parent), rules_key, None,
+                                         source=plan.source_path, file_name=source_path.name)
+                else:
+                    entry = _TrackedPlan(plan.source_path, rules_key, SourceFilter.for_plan(plan))
+                self._plans[plan.id] = entry
+            now = self._clock()
+            if entry.watcher is not None and entry.failed_at is not None:
+                self._stop_entry(entry)
+            if entry.watcher is None:
+                if entry.failed_at is not None and now - entry.failed_at < self.retry_seconds:
+                    return False
+                entry.failed_at = None
+                try:
+                    watcher = self._make_watcher(entry)
+                    started = bool(watcher is not None and watcher.start())
+                except Exception:
+                    logging.warning("Change watcher could not be created", exc_info=True)
+                    watcher, started = None, False
+                if started:
+                    entry.watcher = watcher
+                    entry.last_reconcile = None
+                    entry.dirty = DirtyState(overflow=True)
+                else:
+                    entry.failed_at = now
+                    return False
+            return entry.watcher is not None and entry.failed_at is None
+
+    def is_live(self, plan_id: str) -> bool:
+        with self._lock:
+            entry = self._plans.get(plan_id)
+            return bool(entry is not None and entry.watcher is not None and entry.failed_at is None)
+
+    def needs_reconcile(self, plan_id: str) -> bool:
+        with self._lock:
+            entry = self._plans.get(plan_id)
+            if entry is None or entry.last_reconcile is None:
+                return True
+            return self._clock() - entry.last_reconcile >= self.reconcile_seconds
+
+    def mark_reconciled(self, plan_id: str) -> None:
+        with self._lock:
+            entry = self._plans.get(plan_id)
+            if entry is not None:
+                entry.last_reconcile = self._clock()
+
+    def take_dirty(self, plan_id: str) -> DirtyState:
+        with self._lock:
+            entry = self._plans.get(plan_id)
+        if entry is None:
+            return DirtyState()
+        with entry.lock:
+            state, entry.dirty = entry.dirty, DirtyState()
+        return state
+
+    def mark_overflow(self, plan_id: str) -> None:
+        with self._lock:
+            entry = self._plans.get(plan_id)
+        if entry is not None:
+            entry.on_overflow()
+
+    def retain(self, plan_ids: set[str]) -> None:
+        with self._lock:
+            for plan_id in [item for item in self._plans if item not in plan_ids]:
+                self._stop_entry(self._plans.pop(plan_id))
+
+    @staticmethod
+    def _stop_entry(entry: _TrackedPlan) -> None:
+        watcher, entry.watcher = entry.watcher, None
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:
+                logging.debug("Change watcher stop failed", exc_info=True)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            entries = list(self._plans.values())
+            self._plans.clear()
+            self.enabled = False
+        for entry in entries:
+            self._stop_entry(entry)
+
+
+
 class Scanner:
     @staticmethod
     def scan(
@@ -5044,9 +5828,12 @@ class Scanner:
         cancelled: Callable[[], bool],
         progress: Callable[[ProgressEvent], None],
         operation_id: str,
+        source_filter: "SourceFilter | None" = None,
     ) -> tuple[list[dict[str, Any]], int, str]:
         entries: list[dict[str, Any]] = []
         total = 0
+        if source_filter is not None:
+            source_filter.begin_scan()
         if source.kind == SourceKind.FILE:
             try:
                 stat = source.path.stat()
@@ -5080,7 +5867,9 @@ class Scanner:
                 root = Path(directory)
                 dirs[:] = [name for name in dirs
                            if not (root / name).is_symlink()
-                           and not getattr(root / name, "is_junction", lambda: False)()]
+                           and not getattr(root / name, "is_junction", lambda: False)()
+                           and not (source_filter is not None
+                                    and source_filter.excludes_dir((root / name).relative_to(source.path).as_posix()))]
                 for name in dirs:
                     path = root / name
                     try:
@@ -5116,6 +5905,9 @@ class Scanner:
                     except OSError as exc:
                         raise AppError("SOURCE_LOCKED" if retryable_source_read(exc) else "SOURCE_ACCESS_DENIED",
                                        "Could not check a source file.", str(exc)) from exc
+                    if source_filter is not None and source_filter.excludes_file(
+                            path.relative_to(source.path).as_posix(), stat):
+                        continue
                     entries.append(
                         {
                             "relative_path": path.relative_to(source.path).as_posix(),
@@ -5166,6 +5958,7 @@ class ZipArtifactWriter:
         progress: Callable[[ProgressEvent], None],
         operation_id: str,
         total_bytes: int,
+        skipper: "LockedFileSkipper | None" = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -5202,6 +5995,9 @@ class ZipArtifactWriter:
                                 "sha256": None,
                             }
                         )
+                        continue
+
+                    if skipper is not None and skipper.should_skip(entry):
                         continue
 
                     digest = hashlib.sha256()
@@ -6019,6 +6815,9 @@ class SnapshotService:
         operation_id: str,
         cancelled: Callable[[], bool],
         progress: Callable[[ProgressEvent], None],
+        skipper: "LockedFileSkipper | None" = None,
+        base: dict[str, Any] | None = None,
+        stats: dict[str, int] | None = None,
     ) -> tuple[list[dict[str, Any]], int, int]:
         data_root = temporary_root / StorageService.DIRECT_DATA_DIR_NAME
         data_root.mkdir(parents=True, exist_ok=False)
@@ -6027,6 +6826,7 @@ class SnapshotService:
         files = [entry for entry in entries if entry["entry_type"] == "file"]
         completed_files = 0
         completed_bytes = 0
+        copied_total = 0
 
         for entry in entries:
             if cancelled():
@@ -6047,7 +6847,33 @@ class SnapshotService:
                 )
                 continue
 
+            if skipper is not None and skipper.should_skip(entry):
+                continue
+
             destination.parent.mkdir(parents=True, exist_ok=True)
+
+            if base is not None:
+                linked_digest = self._try_link_unchanged(
+                    entry, base, destination, operation_id, cancelled, progress,
+                    completed_files, len(files), completed_bytes, total_bytes,
+                )
+                if linked_digest is not None:
+                    completed_files += 1
+                    completed_bytes += int(entry["size_bytes"])
+                    if stats is not None:
+                        stats["linked_files"] = stats.get("linked_files", 0) + 1
+                        stats["linked_bytes"] = stats.get("linked_bytes", 0) + int(entry["size_bytes"])
+                    manifest_entries.append(
+                        {
+                            "relative_path": entry["relative_path"],
+                            "entry_type": "file",
+                            "size_bytes": entry["size_bytes"],
+                            "mtime_ns": entry["mtime_ns"],
+                            "sha256": linked_digest,
+                        }
+                    )
+                    continue
+
             digest = hashlib.sha256()
 
             try:
@@ -6077,6 +6903,7 @@ class SnapshotService:
                         digest.update(chunk)
                         completed_bytes += len(chunk)
                         copied_bytes += len(chunk)
+                        copied_total += len(chunk)
 
                         progress(
                             ProgressEvent(
@@ -6123,7 +6950,149 @@ class SnapshotService:
             )
 
         manifest_entries.sort(key=lambda item: item["relative_path"].casefold())
-        return manifest_entries, total_bytes, len(files)
+        # Economy mode reports what was really written; the linked files take no extra space.
+        return manifest_entries, (copied_total if base is not None else total_bytes), len(files)
+
+    def _economy_base(
+        self,
+        plan: PlanDetails,
+        storage_root: Path,
+        source_kind: SourceKind,
+        cancelled: Callable[[], bool],
+    ) -> dict[str, Any] | None:
+        """The previous version to link unchanged files to, or None (plain copy).
+
+        Economy mode needs a folder plan in direct mode and a previous committed direct version whose
+        manifest matches the hash stored in the database."""
+        if plan.storage_mode != StorageMode.DIRECT.value or source_kind != SourceKind.FOLDER:
+            return None
+        if not SourceRules.from_json(plan.rules_json).economy:
+            return None
+        try:
+            candidates = [
+                item for item in self.repo.available_snapshots(plan.id)
+                if item.state == "committed" and item.storage_mode == StorageMode.DIRECT.value
+                and item.verification_state != "failed"
+            ]
+            if not candidates:
+                return None
+            previous = max(candidates, key=lambda item: item.sequence_no)
+            paths = self.storage.artifact_paths(storage_root, plan, previous.sequence_no)
+            if not paths.direct_data_root.is_dir() or not paths.manifest_path.is_file():
+                return None
+            if previous.manifest_sha256 and sha256_file(paths.manifest_path, cancelled) != previous.manifest_sha256:
+                return None
+            manifest = json.loads(paths.manifest_path.read_text(encoding="utf-8"))
+            files = {
+                str(item["relative_path"]): item
+                for item in manifest["entries"]
+                if item.get("entry_type") == "file" and item.get("sha256")
+            }
+            return {"root": paths.direct_data_root, "files": files, "sequence_no": previous.sequence_no}
+        except CancelledError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, AppError):
+            logging.warning("Economy mode: the previous version cannot be used, copying everything", exc_info=True)
+            return None
+
+    @staticmethod
+    def _economy_new_bytes(entries: list[dict[str, Any]], base: dict[str, Any]) -> int:
+        """Upper estimate of the bytes that really have to be written: files that look unchanged are linked."""
+        needed = 0
+        for entry in entries:
+            if entry["entry_type"] != "file":
+                continue
+            previous = base["files"].get(entry["relative_path"])
+            if (
+                previous is not None
+                and int(previous.get("size_bytes", -1)) == int(entry["size_bytes"])
+                and int(previous.get("mtime_ns", -1)) == int(entry["mtime_ns"])
+            ):
+                continue
+            needed += max(0, int(entry["size_bytes"]))
+        return needed
+
+    def _try_link_unchanged(
+        self,
+        entry: dict[str, Any],
+        base: dict[str, Any],
+        destination: Path,
+        operation_id: str,
+        cancelled: Callable[[], bool],
+        progress: Callable[[ProgressEvent], None],
+        completed_files: int,
+        total_files: int,
+        completed_bytes: int,
+        total_bytes: int,
+    ) -> str | None:
+        """Hard-links the file of the previous version when the source content is provably the same.
+
+        Size and modification time must match the previous version, the previous copy must look intact, and the
+        SHA-256 of the source read now must equal the hash recorded in the previous manifest. Any doubt, a
+        different volume or the link limit of the file system returns None and the caller copies the file."""
+        previous = base["files"].get(entry["relative_path"])
+        if previous is None:
+            return None
+        size = int(entry["size_bytes"])
+        if int(previous.get("size_bytes", -1)) != size or int(previous.get("mtime_ns", -1)) != int(entry["mtime_ns"]):
+            return None
+        base_file = base["root"] / Path(entry["relative_path"])
+        try:
+            if base_file.is_symlink():
+                return None
+            info = base_file.stat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            return None
+        digest = hashlib.sha256()
+        read_bytes = 0
+        try:
+            try:
+                stream = entry["source_path"].open("rb")
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                raise AppError("SOURCE_LOCKED" if retryable_source_read(exc) else "SOURCE_ACCESS_DENIED",
+                               "Could not open the source file.", str(exc)) from exc
+            with stream as source:
+                assert_scanned_source_handle(source, entry)
+                while True:
+                    if cancelled():
+                        raise CancelledError()
+                    try:
+                        chunk = source.read(COPY_CHUNK_SIZE)
+                    except OSError as exc:
+                        raise AppError("SOURCE_LOCKED" if retryable_source_read(exc) else "SOURCE_ACCESS_DENIED",
+                                       "Could not read the source file.", str(exc)) from exc
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    read_bytes += len(chunk)
+                    progress(ProgressEvent(
+                        operation_id, "Creating the version…", str(entry["source_path"]),
+                        completed_files, total_files, completed_bytes + read_bytes, total_bytes,
+                    ))
+                assert_scanned_source_handle(source, entry)
+        except FileNotFoundError as exc:
+            raise AppError("SOURCE_CHANGED_DURING_READ", "The source file disappeared during copying.", str(exc)) from exc
+        if read_bytes != size or digest.hexdigest() != previous.get("sha256"):
+            return None
+        try:
+            os.link(base_file, destination)
+        except OSError:
+            logging.debug("Hard link was not possible for %s", base_file, exc_info=True)
+            return None
+        return digest.hexdigest()
+
+    def _reprotect_committed(self, plan: PlanDetails, storage_root: Path) -> None:
+        """Deleting a version makes the files it shared writable; put the read-only protection back."""
+        try:
+            for item in self.repo.available_snapshots(plan.id):
+                if item.state == "committed":
+                    self.storage.finalize_committed_artifact(storage_root, plan, item.sequence_no, item.storage_mode)
+        except Exception:
+            logging.debug("Read-only protection could not be restored for all versions", exc_info=True)
 
     def _artifact_relpath(self, storage_mode: str) -> str:
         if storage_mode == StorageMode.DIRECT.value:
@@ -6210,6 +7179,15 @@ class SnapshotService:
                 operation_id, plan.source_path, progress, cancelled,
             )
             plan = self.repo.plan_details(plan_id)
+            source_filter = SourceFilter.for_plan(plan)
+            plan_rules = (
+                SourceRules.from_json(plan.rules_json)
+                if source.kind == SourceKind.FOLDER else SourceRules()
+            )
+            skipper = (
+                LockedFileSkipper(cancelled, LOCKED_FILE_RETRY_DELAYS, LOCKED_FILE_RETRY_BUDGET_SECONDS)
+                if plan_rules.skip_locked else None
+            )
             storage_root = PathPolicy.validate_storage(
                 plan.storage_path
             )
@@ -6217,13 +7195,20 @@ class SnapshotService:
             self.storage.ensure_root(storage_root, plan.storage_root_id)
 
             entries, total_bytes, fingerprint_before = self._retry_source_task(
-                lambda: Scanner.scan(source, cancelled, progress, operation_id),
+                lambda: Scanner.scan(source, cancelled, progress, operation_id, source_filter),
                 operation_id, str(source.path), progress, cancelled,
             )
 
-            required_bytes = total_bytes + max(
+            excluded_summary = source_filter.summary() if source_filter is not None else None
+
+            economy_base = self._economy_base(plan, storage_root, source.kind, cancelled)
+            economy_stats: dict[str, int] = {}
+            needed_bytes = (
+                self._economy_new_bytes(entries, economy_base) if economy_base is not None else total_bytes
+            )
+            required_bytes = needed_bytes + max(
                 self.reserve_bytes,
-                int(total_bytes * self.reserve_ratio),
+                int(needed_bytes * self.reserve_ratio),
             )
             if shutil.disk_usage(storage_root).free < required_bytes:
                 raise AppError(
@@ -6248,6 +7233,8 @@ class SnapshotService:
                     result_code="BACKUP_NO_CHANGES",
                 )
 
+            unchanged_forced = bool(force) and fingerprint_before == self.repo.last_fingerprint(plan_id)
+
             if cancelled():
                 raise CancelledError()
 
@@ -6265,15 +7252,18 @@ class SnapshotService:
             owns_temporary = True
 
             def write_artifact() -> tuple[list[dict[str, Any]], int, int]:
+                if skipper is not None:
+                    skipper.reset()
+                economy_stats.clear()
                 if plan.storage_mode == StorageMode.DIRECT.value:
                     return self._write_direct_artifact(
                         temporary_root, entries, total_bytes, operation_id,
-                        cancelled, progress,
+                        cancelled, progress, skipper, economy_base, economy_stats,
                     )
                 zip_artifact = temporary_root / StorageService.ZIP_ARTIFACT_NAME
                 zip_result = self.zip_writer.write(
                     zip_artifact, source.kind.value, entries,
-                    cancelled, progress, operation_id, total_bytes,
+                    cancelled, progress, operation_id, total_bytes, skipper,
                 )
                 fsync_file(zip_artifact)
                 return zip_result
@@ -6290,9 +7280,12 @@ class SnapshotService:
                 write_artifact, operation_id, str(source.path),
                 progress, cancelled, reset_partial_artifact,
             )
+            skipped_files = list(skipper.skipped) if skipper is not None else []
+            skipped_total = skipper.skipped_total if skipper is not None else 0
+            file_count = max(0, file_count - skipped_total)
 
             _, _, fingerprint_after = self._retry_source_task(
-                lambda: Scanner.scan(source, cancelled, progress, operation_id),
+                lambda: Scanner.scan(source, cancelled, progress, operation_id, source_filter),
                 operation_id, str(source.path), progress, cancelled,
             )
             self.repo.assert_source_identity(plan)
@@ -6310,6 +7303,20 @@ class SnapshotService:
                 "storage_mode": plan.storage_mode,
                 "entries": manifest_entries,
             }
+            scan_info: dict[str, Any] = {}
+            if excluded_summary is not None:
+                scan_info["rules"] = excluded_summary
+            if skipped_total:
+                scan_info["skipped_total"] = skipped_total
+                scan_info["skipped"] = skipped_files
+            if scan_info:
+                manifest["scan"] = scan_info
+            if economy_base is not None:
+                manifest["economy"] = {
+                    "base_sequence_no": economy_base["sequence_no"],
+                    "linked_files": economy_stats.get("linked_files", 0),
+                    "linked_bytes": economy_stats.get("linked_bytes", 0),
+                }
 
             manifest_path = temporary_root / StorageService.MANIFEST_NAME
             manifest_path.write_text(
@@ -6379,6 +7386,7 @@ class SnapshotService:
                 file_count,
                 fingerprint_before,
                 manifest_hash,
+                skipped_total,
             )
 
             try:
@@ -6429,13 +7437,70 @@ class SnapshotService:
                     operation_id,
                 )
 
+            if economy_base is not None:
+                self._reprotect_committed(plan, storage_root)
+
             self.repo.resolve_plan_issue(plan_id, "SOURCE_LOCKED")
+            result_data: dict[str, Any] | None = (
+                {"unchanged": True, "sequence_no": sequence_no} if unchanged_forced else None
+            )
+            if economy_base is not None and economy_stats.get("linked_files"):
+                try:
+                    result_data = dict(result_data or {})
+                    result_data["economy_saved_bytes"] = economy_stats.get("linked_bytes", 0)
+                    result_data["economy_linked_files"] = economy_stats.get("linked_files", 0)
+                    self.repo.activity(
+                        "info", "BACKUP_ECONOMY_SAVED",
+                        f"Economy mode: {economy_stats.get('linked_files', 0)} unchanged file(s) were linked "
+                        f"instead of copied ({fmt_size(economy_stats.get('linked_bytes', 0))} saved).",
+                        plan_id, operation_id,
+                        {"base_sequence_no": economy_base["sequence_no"], **economy_stats},
+                    )
+                except Exception:
+                    logging.warning("Could not record economy mode statistics", exc_info=True)
+            try:
+                if skipped_total:
+                    self.repo.upsert_issue(
+                        IssueDraft(
+                            dedupe_key=f"BACKUP_FILES_SKIPPED:{plan_id}",
+                            plan_id=plan_id,
+                            severity=IssueSeverity.WARNING.value,
+                            code="BACKUP_FILES_SKIPPED",
+                            title="Some files were not copied",
+                            detail=(
+                                f"{skipped_total} file(s) were in use or not accessible "
+                                "and were left out of the version."
+                            ),
+                        )
+                    )
+                    self.repo.activity(
+                        "warning", "BACKUP_FILES_SKIPPED",
+                        f"{skipped_total} file(s) were in use or not accessible and were skipped.",
+                        plan_id, operation_id,
+                        {"count": skipped_total, "files": skipped_files[:50]},
+                    )
+                    result_data = dict(result_data or {})
+                    result_data["skipped_files"] = skipped_total
+                else:
+                    self.repo.resolve_plan_issue(plan_id, "BACKUP_FILES_SKIPPED")
+                if excluded_summary is not None and (
+                    excluded_summary["excluded_files"] or excluded_summary["excluded_dirs"]
+                    or excluded_summary["offline_files"]
+                ):
+                    self.repo.activity(
+                        "info", "BACKUP_FILES_EXCLUDED",
+                        "Files were left out by the selection rules.",
+                        plan_id, operation_id, excluded_summary,
+                    )
+            except Exception:
+                logging.warning("Could not record skipped or excluded files", exc_info=True)
             mode_label = "ZIP" if plan.storage_mode == StorageMode.ZIP.value else "direct"
             return OperationResult(
                 operation_id,
                 True,
                 f"Version #{sequence_no} created ({mode_label}).",
                 result_code="BACKUP_CREATED",
+                result_data=result_data,
             )
 
         except CancelledError as exc:
@@ -7221,6 +8286,83 @@ def suggest_restore_folder(repo: "Repository", snapshot: "SnapshotInfo") -> str:
     return ""
 
 
+_BAD_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def safe_name_part(text: str, limit: int = 80) -> str:
+    """A file-system safe fragment of a name (Windows rules), never empty."""
+    cleaned = _BAD_NAME_CHARS.sub("_", str(text)).strip(" .")
+    cleaned = cleaned[:limit].rstrip(" .")
+    return cleaned or "item"
+
+
+def replaced_item_name(original_name: str, is_file: bool, stamp: str, sequence_no: int, counter: int = 1) -> str:
+    """Name of a replaced item: 'report (replaced 2026-11-22 01-45-00 by v5).docx'."""
+    if is_file:
+        stem, suffix = Path(original_name).stem, Path(original_name).suffix[:24]
+    else:
+        stem, suffix = original_name, ""
+    tail = f" ({counter})" if counter > 1 else ""
+    return f"{safe_name_part(stem, 80)} (replaced {stamp} by v{sequence_no}){tail}{suffix}"
+
+
+def replaced_items_folder(repo: "Repository", snapshot: "SnapshotInfo") -> Path:
+    """Folder that keeps items replaced by a restore: <root>/<plan name>.
+
+    The root is the saved setting or <Documents>/AmviBackUp replaced. It must not be inside the
+    protected source or inside the storage, otherwise replaced copies would be backed up again.
+    """
+    try:
+        configured = repo.get_setting(SETTING_REPLACED_FOLDER, None)
+    except AppError:
+        configured = None
+    plan_part = safe_name_part(snapshot.display_name or "plan")
+    if isinstance(configured, str) and configured.strip():
+        root = Path(configured.strip()).expanduser()
+        if not root.is_absolute():
+            raise AppError("RESTORE_REPLACED_FOLDER_INVALID", "The folder for replaced items must be an absolute path.")
+        candidates = [root]
+    else:
+        candidates = [base / REPLACED_FOLDER_NAME for base in _restore_base_folders() if base.is_dir()]
+    for root in candidates:
+        folder = root / plan_part
+        if restore_folder_is_allowed(folder, snapshot):
+            return folder
+    raise AppError("RESTORE_REPLACED_FOLDER_INVALID", "No suitable folder for replaced items was found.")
+
+
+def _is_reparse(path: Path) -> bool:
+    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
+
+
+def tree_files(
+    root: Path,
+    cancelled: Callable[[], bool],
+    with_hash: bool = True,
+    exclude: Callable[[str, bool], bool] | None = None,
+) -> dict[str, tuple[int, int, str]]:
+    """relative path -> (size, mtime_ns, sha256). Links are recorded, not followed.
+    ``exclude(relative, is_dir)`` leaves out the paths the selection rules do not copy."""
+    result: dict[str, tuple[int, int, str]] = {}
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        if cancelled():
+            raise CancelledError()
+        if exclude is not None:
+            base = Path(directory)
+            dirs[:] = [d for d in dirs if not exclude((base / d).relative_to(root).as_posix(), True)]
+            files = [f for f in files if not exclude((base / f).relative_to(root).as_posix(), False)]
+        for name in files + [d for d in dirs if (Path(directory) / d).is_symlink()]:
+            path = Path(directory) / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                result[relative] = (-1, 0, "link:" + os.readlink(path))
+                continue
+            info = path.stat()
+            digest = sha256_file(path, cancelled) if with_hash else ""
+            result[relative] = (info.st_size, info.st_mtime_ns, digest)
+    return result
+
+
 def move_restore_no_replace(source: Path, destination: Path) -> None:
     """Publish a checked restore without replacing an existing path, even if it appeared just now.
 
@@ -7874,11 +9016,6 @@ class RestoreService:
                     "SNAPSHOT_NOT_COMMITTED",
                     "The original file can be replaced only from an available version.",
                 )
-            if snapshot.source_kind != SourceKind.FILE.value:
-                raise AppError(
-                    "RESTORE_REPLACE_INVALID",
-                    "Replacing a folder is not supported for this version.",
-                )
             if snapshot.storage_mode not in {
                 StorageMode.DIRECT.value,
                 StorageMode.ZIP.value,
@@ -7887,22 +9024,39 @@ class RestoreService:
                     "STORAGE_MODE_INVALID",
                     "The version storage mode is not supported.",
                 )
+            if snapshot.source_kind == SourceKind.FOLDER.value:
+                return self._replace_original_folder(
+                    operation_id, snapshot, progress, cancelled
+                )
+            if snapshot.source_kind != SourceKind.FILE.value:
+                raise AppError(
+                    "RESTORE_REPLACE_INVALID",
+                    "The version source type is not supported.",
+                )
 
             source = Path(snapshot.source_path)
             PathPolicy._reject_special(str(source))
 
+            source_exists = source.exists() or source.is_symlink()
             if (
                 not source.is_absolute()
                 or source.is_symlink()
-                or not source.is_file()
+                or (source_exists and not source.is_file())
                 or getattr(source, "is_junction", lambda: False)()
             ):
                 raise AppError(
                     "RESTORE_REPLACE_INVALID",
-                    "The original file is missing or is not a regular file.",
+                    "The original file is not a regular file.",
                 )
 
-            parent = source.parent.resolve(strict=True)
+            try:
+                parent = source.parent.resolve(strict=True)
+            except OSError as exc:
+                raise AppError(
+                    "RESTORE_SOURCE_PARENT_MISSING",
+                    "The folder of the original file no longer exists.",
+                    str(exc),
+                ) from exc
             if parent != source.parent:
                 raise AppError(
                     "RESTORE_REPLACE_INVALID",
@@ -8038,90 +9192,102 @@ class RestoreService:
             if cancelled():
                 raise CancelledError()
 
-            before = source.stat()
-            old_hash = sha256_file(source, cancelled)
+            before = source.stat() if source_exists else None
+            old_hash = sha256_file(source, cancelled) if source_exists else ""
 
-            old_copy = (
-                parent
-                / f"{source.stem}-before-restore-{operation_id}{source.suffix}"
-            )
-            if old_copy.exists() or old_copy.is_symlink():
-                raise AppError(
-                    "RESTORE_PREREPLACE_FAILED",
-                    "The name for the copy of the current file is already taken.",
+            if source_exists:
+                old_copy = self._archive_target(
+                    snapshot,
+                    source.name,
+                    True,
+                    before.st_size,
                 )
-
-            try:
-                with (
-                    source.open("rb") as input_stream,
-                    old_copy.open("xb") as output_stream,
-                ):
-                    while True:
-                        if cancelled():
-                            raise CancelledError()
-                        chunk = input_stream.read(COPY_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        output_stream.write(chunk)
-                    output_stream.flush()
-                    os.fsync(output_stream.fileno())
-
-                after = source.stat()
-                if (
-                    before.st_dev != after.st_dev
-                    or before.st_ino != after.st_ino
-                    or before.st_size != after.st_size
-                    or before.st_mtime_ns != after.st_mtime_ns
-                    or sha256_file(source, cancelled) != old_hash
-                    or sha256_file(old_copy, cancelled) != old_hash
-                ):
+                if old_copy.exists() or old_copy.is_symlink():
                     raise AppError(
-                        "RESTORE_SOURCE_CHANGED",
-                        "The original file changed while the replacement was being prepared.",
+                        "RESTORE_PREREPLACE_FAILED",
+                        "The name for the copy of the current file is already taken.",
                     )
-            except CancelledError:
-                if old_copy is not None:
-                    old_copy.unlink(missing_ok=True)
-                old_copy = None
-                raise
-            except AppError:
-                if old_copy is not None:
-                    old_copy.unlink(missing_ok=True)
-                old_copy = None
-                raise
-            except OSError as exc:
-                if old_copy is not None:
-                    old_copy.unlink(missing_ok=True)
-                old_copy = None
-                raise AppError(
-                    "RESTORE_PREREPLACE_FAILED",
-                    "Could not save a copy of the current file. Replacement cancelled.",
-                    str(exc),
-                ) from exc
+
+            if source_exists:
+                try:
+                    with (
+                        source.open("rb") as input_stream,
+                        old_copy.open("xb") as output_stream,
+                    ):
+                        while True:
+                            if cancelled():
+                                raise CancelledError()
+                            chunk = input_stream.read(COPY_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            output_stream.write(chunk)
+                        output_stream.flush()
+                        os.fsync(output_stream.fileno())
+
+                    after = source.stat()
+                    if (
+                        before.st_dev != after.st_dev
+                        or before.st_ino != after.st_ino
+                        or before.st_size != after.st_size
+                        or before.st_mtime_ns != after.st_mtime_ns
+                        or sha256_file(source, cancelled) != old_hash
+                        or sha256_file(old_copy, cancelled) != old_hash
+                    ):
+                        raise AppError(
+                            "RESTORE_SOURCE_CHANGED",
+                            "The original file changed while the replacement was being prepared.",
+                        )
+                except CancelledError:
+                    if old_copy is not None:
+                        old_copy.unlink(missing_ok=True)
+                    old_copy = None
+                    raise
+                except AppError:
+                    if old_copy is not None:
+                        old_copy.unlink(missing_ok=True)
+                    old_copy = None
+                    raise
+                except OSError as exc:
+                    if old_copy is not None:
+                        old_copy.unlink(missing_ok=True)
+                    old_copy = None
+                    raise AppError(
+                        "RESTORE_PREREPLACE_FAILED",
+                        "Could not save a copy of the current file. Replacement cancelled.",
+                        str(exc),
+                    ) from exc
 
             if cancelled():
                 raise CancelledError()
 
             # On replacement the original is checked once more. The copy of the old
             # content stays in place even if a later step fails.
-            current = source.stat()
-            if (
-                source.is_symlink()
-                or not source.is_file()
-                or current.st_dev != before.st_dev
-                or current.st_ino != before.st_ino
-                or current.st_size != before.st_size
-                or current.st_mtime_ns != before.st_mtime_ns
-                or sha256_file(source, cancelled) != old_hash
-            ):
+            if source_exists:
+                current = source.stat()
+                if (
+                    source.is_symlink()
+                    or not source.is_file()
+                    or current.st_dev != before.st_dev
+                    or current.st_ino != before.st_ino
+                    or current.st_size != before.st_size
+                    or current.st_mtime_ns != before.st_mtime_ns
+                    or sha256_file(source, cancelled) != old_hash
+                ):
+                    raise AppError(
+                        "RESTORE_SOURCE_CHANGED",
+                        "The original file changed before the replacement.",
+                    )
+            elif source.exists() or source.is_symlink():
                 raise AppError(
                     "RESTORE_SOURCE_CHANGED",
-                    "The original file changed before the replacement.",
+                    "A file appeared at the original location during the restore.",
                 )
 
             self.repo.recovery_checkpoint(operation_id, {
                 "stage": "ready_to_publish", "snapshot_id": snapshot.id,
-                "source_path": str(source), "previous_copy_path": str(old_copy),
+                "kind": "file",
+                "source_path": str(source),
+                "previous_copy_path": str(old_copy) if old_copy else "",
                 "previous_sha256": old_hash, "restored_sha256": expected_hash,
             })
             # Publication boundary: a cancel after it no longer restores the
@@ -8147,7 +9313,7 @@ class RestoreService:
                 {
                     "snapshot_id": snapshot.id,
                     "source_path": str(source),
-                    "previous_copy_path": str(old_copy),
+                    "previous_copy_path": str(old_copy) if old_copy else "",
                 },
             )
             return OperationResult(
@@ -8155,7 +9321,10 @@ class RestoreService:
                 True,
                 "The original file was restored.",
                 result_code="RESTORE_REPLACE_SUCCEEDED",
-                destination_path=str(old_copy),
+                destination_path=str(old_copy) if old_copy else None,
+                result_data=self._replace_result_data(
+                    snapshot, source, old_copy, "file"
+                ),
             )
 
         except CancelledError as exc:
@@ -8173,7 +9342,7 @@ class RestoreService:
                     exc.technical_details,
                 )
             self.repo.operation_state(operation_id, "failed", exc)
-            if snapshot is not None:
+            if snapshot is not None and exc.code not in RESTORE_USER_ERROR_CODES:
                 self.health.record_error(
                     exc, snapshot.plan_id, snapshot.id
                 )
@@ -8204,6 +9373,326 @@ class RestoreService:
         finally:
             if staged is not None and staged.exists():
                 staged.unlink(missing_ok=True)
+
+    def _archive_target(
+        self,
+        snapshot: SnapshotInfo,
+        original_name: str,
+        is_file: bool,
+        needed_bytes: int,
+    ) -> Path:
+        """Free, labelled path in the folder of replaced items; the folder is created when needed."""
+        folder = replaced_items_folder(self.repo, snapshot)
+        for part in (folder, *folder.parents):
+            if part.exists() and _is_reparse(part):
+                raise AppError(
+                    "RESTORE_REPLACED_FOLDER_INVALID",
+                    "The folder for replaced items is a redirect.",
+                )
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            if not folder.is_dir() or _is_reparse(folder):
+                raise OSError("not a regular folder")
+            free = shutil.disk_usage(folder).free
+        except OSError as exc:
+            raise AppError(
+                "RESTORE_REPLACED_FOLDER_INVALID",
+                "The folder for replaced items is unavailable.",
+                str(exc),
+            ) from exc
+        if free < needed_bytes + REPLACED_SPACE_RESERVE_BYTES:
+            raise AppError(
+                "RESTORE_REPLACED_NO_SPACE",
+                "Not enough space for the copy of the current content.",
+            )
+        stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+        counter = 1
+        candidate = folder / replaced_item_name(original_name, is_file, stamp, snapshot.sequence_no, counter)
+        while candidate.exists() or candidate.is_symlink():
+            counter += 1
+            candidate = folder / replaced_item_name(original_name, is_file, stamp, snapshot.sequence_no, counter)
+        return candidate
+
+    @staticmethod
+    def _replace_result_data(
+        snapshot: SnapshotInfo,
+        source: Path,
+        archive: Path | None,
+        kind: str,
+        leftover: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "kind": kind,
+            "source_path": str(source),
+            "archive_path": str(archive) if archive else "",
+            "archive_folder": str(archive.parent) if archive else "",
+            "sequence_no": snapshot.sequence_no,
+            "created_at_utc_ms": snapshot.created_at_utc_ms,
+            "file_count": snapshot.file_count,
+            "replaced": archive is not None,
+            "leftover": leftover,
+        }
+
+    def _replace_original_folder(
+        self,
+        operation_id: str,
+        snapshot: SnapshotInfo,
+        progress: Callable[[ProgressEvent], None],
+        cancelled: Callable[[], bool],
+    ) -> OperationResult:
+        """The saved folder version becomes the current folder; the previous content is kept, labelled.
+
+        Order: build and verify the new folder next to the source, copy and verify the old content
+        into the folder of replaced items, then two renames in the same folder. Any failure before
+        the renames leaves the original untouched.
+        """
+        staged: Path | None = None
+        swap: Path | None = None
+        archive: Path | None = None
+        moved_aside = False
+        published = False
+        try:
+            source = Path(snapshot.source_path)
+            PathPolicy._reject_special(str(source))
+            source_exists = source.exists() or source.is_symlink()
+            if (
+                not source.is_absolute()
+                or source.is_symlink()
+                or (source_exists and not source.is_dir())
+                or getattr(source, "is_junction", lambda: False)()
+            ):
+                raise AppError(
+                    "RESTORE_REPLACE_INVALID",
+                    "The original folder is not a regular folder.",
+                )
+            try:
+                parent = source.parent.resolve(strict=True)
+            except OSError as exc:
+                raise AppError(
+                    "RESTORE_SOURCE_PARENT_MISSING",
+                    "The folder next to the original no longer exists.",
+                    str(exc),
+                ) from exc
+            if parent != source.parent:
+                raise AppError(
+                    "RESTORE_REPLACE_INVALID",
+                    "The path to the original folder is redirected.",
+                )
+            storage = Path(snapshot.storage_path)
+            if PathPolicy.inside(source, storage) or PathPolicy.inside(storage, source):
+                raise AppError(
+                    "RESTORE_REPLACE_INVALID",
+                    "The original folder and the storage overlap.",
+                )
+            if cancelled():
+                raise CancelledError()
+
+            paths = self.verifier.artifact_paths(snapshot)
+            manifest = self.verifier._read_manifest(snapshot, paths.manifest_path, cancelled)
+            entries = manifest["entries"]
+            if manifest.get("source_kind") != SourceKind.FOLDER.value:
+                raise AppError(
+                    "SNAPSHOT_CORRUPTED",
+                    "The version content does not match the original folder.",
+                )
+
+            # Files that the plan does not copy (selection rules) are not part of the replacement:
+            # they stay where they are and are not moved to the folder of replaced items.
+            try:
+                rule_filter = SourceFilter.for_plan(self.repo.plan_details(snapshot.plan_id))
+            except AppError:
+                rule_filter = None
+            kept_roots: list[tuple[str, str]] = []
+            if rule_filter is not None and source_exists:
+                kept_roots = rule_filter.excluded_roots(source, cancelled)
+                if any(reason == "offline" for _name, reason in kept_roots):
+                    raise AppError(
+                        "RESTORE_REPLACE_OFFLINE_FILES",
+                        "The folder contains cloud-only files. Restore to another folder instead.",
+                    )
+            exclude_rules = rule_filter.path_excluded if rule_filter is not None else None
+
+            def ignore_excluded(directory: str, names: list[str]) -> list[str]:
+                if rule_filter is None:
+                    return []
+                base = Path(directory).relative_to(source).as_posix()
+                prefix = "" if base == "." else base + "/"
+                return [
+                    name for name in names
+                    if rule_filter.path_excluded(prefix + name, (Path(directory) / name).is_dir())
+                ]
+
+            staged = parent / f".amvibackup-restore-{operation_id}.tmp"
+            swap = parent / f".amvibackup-swap-{operation_id}.tmp"
+            if any(p.exists() or p.is_symlink() for p in (staged, swap)):
+                raise AppError(
+                    "RESTORE_TEMP_EXISTS",
+                    "The temporary restore path already exists.",
+                )
+
+            progress(ProgressEvent(
+                operation_id, "Checking the file before replacing…", str(source), 0, 1, 0, 0,
+            ))
+            if snapshot.storage_mode == StorageMode.DIRECT.value:
+                if not paths.direct_data_root.is_dir():
+                    raise AppError(
+                        "SNAPSHOT_CORRUPTED",
+                        "The direct snapshot data is missing.",
+                    )
+                shutil.copytree(paths.direct_data_root, staged)
+            else:
+                staged.mkdir(parents=True, exist_ok=False)
+                self.verifier.zip_reader.extract_to(
+                    paths.zip_artifact, entries, staged, cancelled, progress, operation_id,
+                )
+            self._verify_restored_output(staged, SourceKind.FOLDER.value, entries, cancelled)
+            if cancelled():
+                raise CancelledError()
+
+            before_files: dict[str, tuple[int, int, str]] = {}
+            if source_exists:
+                before_files = tree_files(source, cancelled, exclude=exclude_rules)
+                needed = sum(max(0, item[0]) for item in before_files.values())
+                archive = self._archive_target(snapshot, source.name, False, needed)
+                try:
+                    shutil.copytree(source, archive, symlinks=True, ignore=ignore_excluded if rule_filter else None)
+                except OSError as exc:
+                    shutil.rmtree(archive, ignore_errors=True)
+                    archive = None
+                    raise AppError(
+                        "RESTORE_PREREPLACE_FAILED",
+                        "Could not save a copy of the current folder. Replacement cancelled.",
+                        str(exc),
+                    ) from exc
+                copied = tree_files(archive, cancelled)
+                if {k: (v[0], v[2]) for k, v in copied.items()} != {
+                    k: (v[0], v[2]) for k, v in before_files.items()
+                }:
+                    shutil.rmtree(archive, ignore_errors=True)
+                    archive = None
+                    raise AppError(
+                        "RESTORE_SOURCE_CHANGED",
+                        "The original folder changed while the copy of it was being made.",
+                    )
+                now_files = tree_files(source, cancelled, with_hash=False, exclude=exclude_rules)
+                if {k: (v[0], v[1]) for k, v in now_files.items()} != {
+                    k: (v[0], v[1]) for k, v in before_files.items()
+                }:
+                    raise AppError(
+                        "RESTORE_SOURCE_CHANGED",
+                        "The original folder changed before the replacement.",
+                    )
+            elif source.exists() or source.is_symlink():
+                raise AppError(
+                    "RESTORE_SOURCE_CHANGED",
+                    "A folder appeared at the original location during the restore.",
+                )
+            if cancelled():
+                raise CancelledError()
+
+            for relative, _reason in kept_roots:
+                left_alone = source / relative
+                carried = staged / relative
+                if carried.exists() or carried.is_symlink():
+                    continue
+                carried.parent.mkdir(parents=True, exist_ok=True)
+                if left_alone.is_dir() and not left_alone.is_symlink():
+                    shutil.copytree(left_alone, carried, symlinks=True)
+                else:
+                    shutil.copy2(left_alone, carried, follow_symlinks=False)
+            self.repo.recovery_checkpoint(operation_id, {
+                "stage": "ready_to_publish", "snapshot_id": snapshot.id, "kind": "folder",
+                "source_path": str(source),
+                "previous_copy_path": str(archive) if archive else "",
+                "staged_path": str(staged), "swap_path": str(swap),
+            })
+            if source_exists:
+                try:
+                    os.rename(source, swap)
+                except OSError as exc:
+                    raise AppError(
+                        "RESTORE_FOLDER_BUSY",
+                        "The folder is in use by another program. Close it and try again.",
+                        str(exc),
+                    ) from exc
+                moved_aside = True
+            try:
+                os.rename(staged, source)
+            except OSError as exc:
+                if moved_aside:
+                    try:
+                        os.rename(swap, source)
+                        moved_aside = False
+                    except OSError:
+                        logging.exception("Could not put the original folder back")
+                raise AppError(
+                    "RESTORE_FOLDER_BUSY",
+                    "The folder is in use by another program. Close it and try again.",
+                    str(exc),
+                ) from exc
+            published = True
+            staged = None
+
+            leftover = ""
+            if moved_aside:
+                try:
+                    shutil.rmtree(swap)
+                except OSError:
+                    logging.warning("Could not remove %s", swap, exc_info=True)
+                    leftover = str(swap)
+            self.repo.adopt_restored_source_identity(snapshot.plan_id)
+            self.repo.operation_state(operation_id, "succeeded")
+            self.repo.activity(
+                "info",
+                "RESTORE_REPLACE_SUCCEEDED",
+                "The original folder was replaced with a saved version.",
+                snapshot.plan_id,
+                operation_id,
+                {
+                    "snapshot_id": snapshot.id,
+                    "source_path": str(source),
+                    "previous_copy_path": str(archive) if archive else "",
+                    "leftover": leftover,
+                },
+            )
+            return OperationResult(
+                operation_id,
+                True,
+                "The original folder was restored.",
+                result_code="RESTORE_REPLACE_SUCCEEDED",
+                destination_path=str(archive) if archive else None,
+                result_data=self._replace_result_data(snapshot, source, archive, "folder", leftover),
+            )
+        except CancelledError as exc:
+            self.repo.operation_state(operation_id, "cancelled", exc)
+            return OperationResult(operation_id, False, exc.user_message, exc.code)
+        except AppError as exc:
+            if published or moved_aside:
+                exc = AppError(
+                    "RESTORE_REPLACE_REVIEW_REQUIRED",
+                    "The folder may have been replaced, but the final step failed. "
+                    "Check the original folder and the saved copy.",
+                    exc.technical_details,
+                )
+            self.repo.operation_state(operation_id, "failed", exc)
+            if exc.code not in RESTORE_USER_ERROR_CODES:
+                self.health.record_error(exc, snapshot.plan_id, snapshot.id)
+            return OperationResult(operation_id, False, exc.user_message, exc.code)
+        except Exception:
+            logging.exception("Replace-original-folder restore failure")
+            error = AppError(
+                "RESTORE_REPLACE_REVIEW_REQUIRED" if (published or moved_aside) else "RESTORE_DESTINATION_FAILED",
+                "Check the original folder and its saved copy."
+                if (published or moved_aside)
+                else "Could not replace the original folder.",
+                traceback.format_exc(),
+            )
+            self.repo.operation_state(operation_id, "failed", error)
+            self.health.record_error(error, snapshot.plan_id, snapshot.id)
+            return OperationResult(operation_id, False, error.user_message, error.code)
+        finally:
+            if staged is not None and not moved_aside and staged.exists():
+                shutil.rmtree(staged, ignore_errors=True)
 
     def restore_to_directory(
         self,
@@ -9873,6 +11362,23 @@ class RecoveryService:
         op_id = row["id"]
         previous = source.parent / f"{source.stem}-before-restore-{op_id}{source.suffix}"
         staged = source.parent / f".amvibackup-replace-{op_id}.tmp"
+        try:
+            checkpoint = self.repo.operation_payload(op_id).get("recovery_checkpoint")
+        except (AppError, OSError, ValueError):
+            checkpoint = None
+        if isinstance(checkpoint, dict) and isinstance(checkpoint.get("previous_copy_path"), str):
+            if checkpoint["previous_copy_path"]:
+                previous = Path(checkpoint["previous_copy_path"])
+            if checkpoint.get("kind") == "folder":
+                return {
+                    "state": "failed", "manual_review": True,
+                    "error_code": "RESTORE_REPLACE_REVIEW_REQUIRED",
+                    "detail": (
+                        f"Interrupted folder replacement: check the original {source}, the copy of the previous "
+                        f"content {previous} and the temporary folders {checkpoint.get('staged_path')} / "
+                        f"{checkpoint.get('swap_path')}. No files were deleted."
+                    ),
+                }
         unresolved = {
             "state": "failed", "manual_review": True,
             "error_code": "RESTORE_REPLACE_REVIEW_REQUIRED",
@@ -10382,12 +11888,15 @@ class PollingChangeWatcher:
         self.repo = repo
         self.health = health
         self.coordinator = coordinator
+        self.tracker: ChangeTracker | None = None
 
     def poll_once(
         self,
         now_utc_ms: int,
     ) -> list[AutoDecision]:
         decisions: list[AutoDecision] = []
+        tracker = self.tracker
+        active_ids: set[str] = set()
 
         for summary in self.repo.plan_summaries(False):
             if summary.state != PlanState.ENABLED.value:
@@ -10396,6 +11905,7 @@ class PollingChangeWatcher:
             if not summary.on_change_enabled:
                 continue
 
+            active_ids.add(summary.id)
             plan = self.repo.plan_details(summary.id)
 
             try:
@@ -10416,9 +11926,34 @@ class PollingChangeWatcher:
                 descriptor = PathPolicy.validate_source(
                     plan.source_path
                 )
-                fingerprint, current_total_bytes = source_metadata_scan(descriptor)
+                watching = bool(tracker is not None and tracker.ensure(plan))
+                dirty = tracker.take_dirty(plan.id) if watching else None
+                if (
+                    dirty is not None
+                    and plan.last_source_scan_fingerprint
+                    and not dirty.has_changes
+                    and not tracker.needs_reconcile(plan.id)
+                ):
+                    # Live notifications are running and saw nothing: no need to walk the folder.
+                    decisions.append(
+                        AutoDecision(
+                            plan_id=plan.id,
+                            action="no_change",
+                            reason=TriggerReason.EVENT.value,
+                            detail="Live change tracking saw no changes.",
+                            trigger_mask=plan.pending_trigger_mask,
+                        )
+                    )
+                    continue
+                fingerprint, current_total_bytes = source_metadata_scan(
+                    descriptor, SourceFilter.for_plan(plan)
+                )
+                if watching:
+                    tracker.mark_reconciled(plan.id)
 
             except AppError as exc:
+                if tracker is not None:
+                    tracker.mark_overflow(plan.id)
                 self.health.record_error(exc, plan.id)
                 if self.coordinator.controller is not None:
                     ui = self.coordinator.controller
@@ -10509,6 +12044,9 @@ class PollingChangeWatcher:
                 )
 
             decisions.append(decision)
+
+        if tracker is not None and tracker.enabled:
+            tracker.retain(active_ids)
 
         return decisions
 
@@ -10695,6 +12233,124 @@ class ScheduleCoordinator:
             decisions.append(decision)
 
         return decisions
+
+
+CHANGE_STATS_VERSION = 1
+CHANGE_STATS_MAX_VERSIONS = 40
+
+
+class ChangeStatsService:
+    """Counts what changed between neighbouring versions, using only their manifests.
+
+    The counts are cached in AppSettings (one small record per version), so a version is read once.
+    The cache can be dropped at any moment: it is recomputed from the manifests.
+    """
+
+    def __init__(self, repo: "Repository", verifier: "VerificationService") -> None:
+        self.repo = repo
+        self.verifier = verifier
+
+    @staticmethod
+    def cache_key(snapshot_id: str) -> str:
+        return f"stats.changes.{snapshot_id}"
+
+    def cached(self, snapshot_id: str) -> dict[str, Any] | None:
+        try:
+            value = self.repo.get_setting(self.cache_key(snapshot_id), None)
+        except AppError:
+            return None
+        needed = ("added", "changed", "removed", "files", "bytes")
+        if (
+            isinstance(value, dict)
+            and value.get("v") == CHANGE_STATS_VERSION
+            and all(type(value.get(name)) is int and value[name] >= 0 for name in needed)
+        ):
+            return value
+        return None
+
+    def plan_stats(self, plan_id: str, cancelled: Callable[[], bool]) -> list[dict[str, Any]]:
+        """Rows from the oldest to the newest version (at most CHANGE_STATS_MAX_VERSIONS newest ones)."""
+        snapshots = list(reversed(self.repo.available_snapshots(plan_id)))[-CHANGE_STATS_MAX_VERSIONS:]
+        memo: dict[str, dict[str, tuple[Any, Any]]] = {}
+
+        def load(snapshot: SnapshotInfo) -> dict[str, tuple[Any, Any]]:
+            if snapshot.id not in memo:
+                manifest = self.verifier._read_manifest(
+                    snapshot, self.verifier.artifact_paths(snapshot).manifest_path, cancelled
+                )
+                memo[snapshot.id] = {
+                    entry["relative_path"]: (entry.get("size_bytes"), entry.get("sha256"))
+                    for entry in manifest["entries"]
+                    if isinstance(entry, dict) and entry.get("entry_type") == "file"
+                }
+                while len(memo) > 2:
+                    memo.pop(next(iter(memo)))
+            return memo[snapshot.id]
+
+        rows: list[dict[str, Any]] = []
+        for index, snapshot in enumerate(snapshots):
+            if cancelled():
+                raise CancelledError()
+            base = snapshots[index - 1] if index else None
+            base_id = base.id if base else None
+            record = self.cached(snapshot.id)
+            if record is None or record.get("base") != base_id:
+                try:
+                    current = load(snapshot)
+                    old = load(base) if base else {}
+                except CancelledError:
+                    raise
+                except (AppError, OSError, ValueError, KeyError, TypeError):
+                    logging.warning("Could not count the changes of version %s", snapshot.id, exc_info=True)
+                    continue
+                record = {
+                    "v": CHANGE_STATS_VERSION,
+                    "base": base_id,
+                    "added": sum(1 for path in current if path not in old),
+                    "removed": sum(1 for path in old if path not in current),
+                    "changed": sum(1 for path, value in current.items() if path in old and old[path] != value),
+                    "files": len(current),
+                    "bytes": sum(v[0] for v in current.values() if type(v[0]) is int),
+                }
+                try:
+                    self.repo.set_setting(self.cache_key(snapshot.id), record)
+                except AppError:
+                    logging.debug("Change counts were not cached", exc_info=True)
+            rows.append({
+                **record,
+                "snapshot_id": snapshot.id,
+                "sequence_no": snapshot.sequence_no,
+                "created_at_utc_ms": snapshot.created_at_utc_ms,
+                "stored_size_bytes": snapshot.stored_size_bytes,
+            })
+        return rows
+
+    def compute(
+        self,
+        operation_id: str,
+        plan_ids: list[str] | None,
+        progress: Callable[[ProgressEvent], None],
+        cancelled: Callable[[], bool],
+    ) -> OperationResult:
+        if not plan_ids:
+            plan_ids = [summary.id for summary in self.repo.plan_summaries(False)]
+        plans: dict[str, list[dict[str, Any]]] = {}
+        for plan_id in plan_ids:
+            if cancelled():
+                raise CancelledError()
+            try:
+                plans[plan_id] = self.plan_stats(plan_id, cancelled)
+            except CancelledError:
+                raise
+            except AppError:
+                logging.warning("Change counts skipped for plan %s", plan_id, exc_info=True)
+        return OperationResult(
+            operation_id,
+            True,
+            "The change counts are ready.",
+            result_code="VERSION_STATS_READY",
+            result_data={"plans": plans},
+        )
 
 
 class OperationWorker(QObject):
@@ -10939,6 +12595,14 @@ class OperationWorker(QObject):
                     cancelled,
                 )
 
+            elif kind == OperationType.VERSION_STATS.value:
+                result = self.controller.stats_service.compute(
+                    operation_id,
+                    command.get("plan_ids"),
+                    progress,
+                    cancelled,
+                )
+
             elif kind == OperationType.RECOVER_PLAN.value:
                 result = self.controller.recovery_service.review_plan(
                     operation_id,
@@ -11107,49 +12771,63 @@ class PlanCard(QFrame):
     def __init__(self, plan: PlanSummary, health: PlanHealth, selected: bool, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.plan_id = plan.id
+        self._styles: dict[str, str] = {}
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumHeight(84)
         self.setProperty("role", "card")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
-        color = StatusBadge.COLORS.get(health.state, "#9aa8bc")
-        stripe = QFrame()
-        stripe.setFixedWidth(4)
-        stripe.setStyleSheet(f"background: {color}; border-radius: 2px;")
-        layout.addWidget(stripe)
+        self.stripe = QFrame()
+        self.stripe.setFixedWidth(4)
+        layout.addWidget(self.stripe)
         info = QVBoxLayout()
         info.setSpacing(2)
-        title = QLabel(plan.display_name)
-        title.setProperty("role", "subtitle")
-        path = QLabel()
-        path.setProperty("role", "muted")
-        path.setStyleSheet("font-size: 11px;")
-        path.setToolTip(plan.source_path)
-        path.setSizePolicy(
+        self.title_label = QLabel()
+        self.title_label.setProperty("role", "subtitle")
+        self.path_label = QLabel()
+        self.path_label.setProperty("role", "muted")
+        self.path_label.setSizePolicy(
             QSizePolicy.Policy.Ignored,
             QSizePolicy.Policy.Preferred,
         )
-
-        metrics = path.fontMetrics()
-        path.setText(
-            metrics.elidedText(
-                plan.source_path,
-                Qt.TextElideMode.ElideMiddle,
-                250,
-            )
-        )
-        state = QLabel(health.title)
-        state.setStyleSheet(f"color: {color}; font-size: 11px;")
-        info.addWidget(title)
-        info.addWidget(path)
-        info.addWidget(state)
+        self.state_label = QLabel()
+        info.addWidget(self.title_label)
+        info.addWidget(self.path_label)
+        info.addWidget(self.state_label)
         layout.addLayout(info, 1)
+        self.update_data(plan, health, selected)
+
+    def _style(self, widget: QWidget, key: str, sheet: str) -> None:
+        if self._styles.get(key) != sheet:
+            self._styles[key] = sheet
+            widget.setStyleSheet(sheet)
+
+    @staticmethod
+    def _text(label: QLabel, text: str) -> None:
+        if label.text() != text:
+            label.setText(text)
+
+    def update_data(self, plan: PlanSummary, health: PlanHealth, selected: bool) -> None:
+        """Brings the card up to date without rebuilding it (no flicker, no new widgets)."""
+        color = StatusBadge.COLORS.get(health.state, "#9aa8bc")
+        self._style(self.stripe, "stripe", f"background: {color}; border-radius: 2px;")
+        self._text(self.title_label, plan.display_name)
+        self._style(self.path_label, "path", "font-size: 11px;")
+        if self.path_label.toolTip() != plan.source_path:
+            self.path_label.setToolTip(plan.source_path)
+        self._text(
+            self.path_label,
+            self.path_label.fontMetrics().elidedText(plan.source_path, Qt.TextElideMode.ElideMiddle, 250),
+        )
+        self._text(self.state_label, health.title)
+        self._style(self.state_label, "state", f"color: {color}; font-size: 11px;")
         border = color if selected else "#303b50"
         width = "2px" if selected else "1px"
-        self.setStyleSheet(
+        self._style(
+            self, "card",
             f"QFrame[role='card'] {{ background:#181e28; border:{width} solid {border}; border-radius:8px; }}"
-            "QFrame[role='card']:hover { background:#202837; }"
+            "QFrame[role='card']:hover { background:#202837; }",
         )
 
     def mousePressEvent(self, event: Any) -> None:
@@ -11652,6 +13330,47 @@ class PlanEditor(QDialog):
         lay.addLayout(name_row)
         col.addWidget(card)
 
+        # what a folder plan copies (selection rules)
+        stored_rules = (
+            SourceRules.from_json(plan.rules_json) if plan is not None
+            else SourceRules(preset=True, skip_offline=True, skip_locked=True)
+        )
+        self.rules_card, rules_lay = self._card(tr_or(controller, "rules.card", "What to copy"))
+        self.rules_preset_check = QCheckBox(tr_or(
+            controller, "rules.preset",
+            "Skip temporary and system files (~$*, *.tmp, Thumbs.db, desktop.ini ...)"))
+        self.rules_preset_check.setChecked(stored_rules.preset)
+        self.rules_offline_check = QCheckBox(tr_or(
+            controller, "rules.skip_offline", "Do not download files that are only in the cloud (OneDrive)"))
+        self.rules_offline_check.setChecked(stored_rules.skip_offline)
+        self.rules_locked_check = QCheckBox(tr_or(
+            controller, "rules.skip_locked", "Skip files that are in use instead of stopping the copy"))
+        self.rules_locked_check.setChecked(stored_rules.skip_locked)
+        self.rules_economy_check = QCheckBox(tr_or(
+            controller, "rules.economy",
+            "Economy mode: files that did not change are linked to the previous version instead of copied again"))
+        self.rules_economy_check.setToolTip(tr_or(
+            controller, "rules.economy_tip",
+            "Saves disk space. Needs an NTFS backup disk and the Direct format. A damaged shared file affects "
+            "every version that shares it, so check versions from time to time."))
+        self.rules_economy_check.setChecked(stored_rules.economy)
+        self.rules_edit = QTextEdit()
+        self.rules_edit.setAcceptRichText(False)
+        self.rules_edit.setFixedHeight(84)
+        self.rules_edit.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+        self.rules_edit.setPlaceholderText(tr_or(
+            controller, "rules.placeholder", "One rule per line, for example:\nnode_modules/\n*.iso\n!keep.tmp"))
+        self.rules_edit.setPlainText(stored_rules.patterns_text())
+        self.rules_note = QLabel(tr_or(
+            controller, "rules.note",
+            "Applies to folders. Left-out files are not copied, and they stay untouched when you restore over the original folder."))
+        self.rules_note.setProperty("role", "muted")
+        self.rules_note.setWordWrap(True)
+        for widget in (self.rules_preset_check, self.rules_offline_check, self.rules_locked_check,
+                       self.rules_economy_check, self.rules_edit, self.rules_note):
+            rules_lay.addWidget(widget)
+        col.addWidget(self.rules_card)
+
         # basic page
         self.basic_widget = QWidget()
         basic_layout = QVBoxLayout(self.basic_widget)
@@ -11732,6 +13451,8 @@ class PlanEditor(QDialog):
         selected_mode = plan.storage_mode if plan else StorageMode.DIRECT.value
         index = self.mode_combo.findData(selected_mode)
         self.mode_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.mode_combo.currentIndexChanged.connect(lambda _=0: self._update_economy_enabled())
+        self._update_economy_enabled()
         self.keep_spin = QSpinBox()
         self.keep_spin.setRange(MIN_KEEP_LAST_N, MAX_KEEP_LAST_N)
         self.keep_spin.setValue(plan.keep_last_n if plan else DEFAULT_KEEP_LAST_N)
@@ -11920,6 +13641,8 @@ class PlanEditor(QDialog):
         self._poll_timer.setInterval(250)
         self._poll_timer.timeout.connect(self._poll_scan)
         self.source_edit.textChanged.connect(self._on_source_changed)
+        self.source_edit.textChanged.connect(lambda _text="": self._update_rules_visibility())
+        self._update_rules_visibility()
         self.storage_edit.textChanged.connect(self._refresh_summary)
         for spin in (self.keep_spin, self.retention_daily_spin, self.retention_weekly_spin,
                      self.retention_monthly_spin, self.debounce_spin, self.min_interval_spin, self.schedule_spin):
@@ -12265,6 +13988,15 @@ class PlanEditor(QDialog):
         self._overlap_cache = (key, value)
         return value
 
+    def _cached_same_volume(self, source: str, storage: str) -> bool:
+        key = (source, storage)
+        cached = getattr(self, "_same_volume_cache", None)
+        if cached and cached[0] == key:
+            return cached[1]
+        value = same_volume(source, storage)
+        self._same_volume_cache = (key, value)
+        return value
+
     def _refresh_summary(self) -> None:
         tr = self.controller.i18n.tr
         source = self.source_edit.text().strip()
@@ -12297,6 +14029,8 @@ class PlanEditor(QDialog):
         if self.storage_hint.text() == "" and overlap:
             self.storage_hint.setText(warnings[-1])
             self.storage_hint.setStyleSheet("color:#ef6974;")
+        if not overlap and source and storage and self._cached_same_volume(source, storage):
+            warnings.append(tr("planform.warn.same_disk"))
         if free is not None and state.get("done") and state.get("ok"):
             need = int(state["bytes"] + max(FREE_SPACE_MIN_RESERVE_BYTES, state["bytes"] * FREE_SPACE_RESERVE_RATIO))
             if (state["bytes"] > free) or (not state.get("partial") and need > free):
@@ -12500,6 +14234,35 @@ class PlanEditor(QDialog):
             change_threshold_bytes=int(self.threshold_combo.currentData() or 0),
         )
 
+    def _source_is_folder(self) -> bool:
+        try:
+            return Path(self.source_edit.text().strip()).is_dir()
+        except (OSError, ValueError):
+            return False
+
+    def _update_rules_visibility(self) -> None:
+        text = self.source_edit.text().strip()
+        self.rules_card.setVisible(not text or self._source_is_folder())
+
+    def _update_economy_enabled(self) -> None:
+        """Economy mode links files, so it exists only for the Direct format."""
+        direct = self.mode_combo.currentData() == StorageMode.DIRECT.value
+        self.rules_economy_check.setEnabled(direct)
+        if not direct:
+            self.rules_economy_check.setChecked(False)
+
+    def _rules_json_for_save(self) -> str:
+        if not self._source_is_folder():
+            return ""
+        return SourceRules.from_text(
+            self.rules_edit.toPlainText(),
+            self.rules_preset_check.isChecked(),
+            self.rules_offline_check.isChecked(),
+            self.rules_locked_check.isChecked(),
+            self.rules_economy_check.isChecked()
+            and self.mode_combo.currentData() == StorageMode.DIRECT.value,
+        ).to_json()
+
     def save(self, start_first_backup: bool = False) -> None:
         tr = self.controller.i18n.tr
         try:
@@ -12528,7 +14291,8 @@ class PlanEditor(QDialog):
             saved_id = self.controller.save_plan_with_policy(
                 self.plan.id if self.plan else None,self.name_edit.text().strip() or self._derived_name(),self.note_edit.toPlainText(),
                 self.source_edit.text(),self.storage_edit.text(),self.keep_spin.value(),
-                str(self.mode_combo.currentData()),self.build_trigger_policy(),retention,preview_token)
+                str(self.mode_combo.currentData()),self.build_trigger_policy(),retention,preview_token,
+                rules_json=self._rules_json_for_save())
             if preview is not None and preview.delete_count:
                 current_preview = self.controller.retention_change_preview(saved_id,retention)
                 if current_preview.delete_snapshot_ids != preview.delete_snapshot_ids:
@@ -12909,6 +14673,67 @@ class SettingsDialog(QDialog):
         language_hint.setProperty("role", "muted")
         language_hint.setWordWrap(True)
         layout.addWidget(language_hint)
+
+        restore_card = QFrame()
+        restore_card.setProperty("role", "card")
+        restore_layout = QVBoxLayout(restore_card)
+        restore_title = QLabel(tr("settings.restore"))
+        restore_title.setProperty("role", "subtitle")
+        restore_layout.addWidget(restore_title)
+        self.restore_result_check = QCheckBox(tr("settings.restore_result"))
+        self.restore_result_check.setChecked(
+            not self._get_bool_setting(SETTING_HIDE_RESTORE_RESULT, False)
+        )
+        self.restore_result_check.toggled.connect(
+            lambda on: _save_setting_quietly(controller.repo, SETTING_HIDE_RESTORE_RESULT, not on)
+        )
+        restore_layout.addWidget(self.restore_result_check)
+        restore_layout.addWidget(QLabel(tr("settings.replaced_folder")))
+        folder_row = QHBoxLayout()
+        self.replaced_folder_edit = QLineEdit()
+        try:
+            saved_folder = controller.repo.get_setting(SETTING_REPLACED_FOLDER, "") or ""
+        except AppError:
+            saved_folder = ""
+        self.replaced_folder_edit.setText(str(saved_folder))
+        default_bases = _restore_base_folders()
+        default_folder = str((default_bases[0] if default_bases else Path.home()) / REPLACED_FOLDER_NAME)
+        self.replaced_folder_edit.setPlaceholderText(default_folder)
+
+        def save_replaced_folder() -> None:
+            text = self.replaced_folder_edit.text().strip()
+            if text and not Path(text).expanduser().is_absolute():
+                self.replaced_folder_edit.setText("")
+                text = ""
+            _save_setting_quietly(controller.repo, SETTING_REPLACED_FOLDER, text)
+
+        def choose_replaced_folder() -> None:
+            value = QFileDialog.getExistingDirectory(
+                self, tr("settings.replaced_folder"), self.replaced_folder_edit.text().strip() or default_folder
+            )
+            if value:
+                self.replaced_folder_edit.setText(value)
+                save_replaced_folder()
+
+        def open_replaced_folder() -> None:
+            target = Path(self.replaced_folder_edit.text().strip() or default_folder).expanduser()
+            if target.is_dir():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+        self.replaced_folder_edit.editingFinished.connect(save_replaced_folder)
+        browse_replaced = QPushButton(tr("setup.wizard.browse"))
+        browse_replaced.clicked.connect(lambda _c=False: choose_replaced_folder())
+        open_replaced = QPushButton(tr("plan_delete.open_folder"))
+        open_replaced.clicked.connect(lambda _c=False: open_replaced_folder())
+        folder_row.addWidget(self.replaced_folder_edit, 1)
+        folder_row.addWidget(browse_replaced)
+        folder_row.addWidget(open_replaced)
+        restore_layout.addLayout(folder_row)
+        replaced_hint = QLabel(tr("settings.replaced_folder_hint"))
+        replaced_hint.setProperty("role", "muted")
+        replaced_hint.setWordWrap(True)
+        restore_layout.addWidget(replaced_hint)
+        layout.addWidget(restore_card)
 
         runtime = QFrame()
         runtime.setProperty("role", "card")
@@ -13947,7 +15772,13 @@ class ProtectionWizard19(QDialog):
         row2 = QHBoxLayout()
         self.storage_edit = QLineEdit(); row2.addWidget(self.storage_edit, 1)
         browse2 = QPushButton(tr("setup.wizard.browse")); browse2.clicked.connect(self.pick_storage); row2.addWidget(browse2)
-        l2.addLayout(row2); l2.addStretch()
+        l2.addLayout(row2)
+        self.storage_warning = QLabel("")
+        self.storage_warning.setWordWrap(True)
+        self.storage_warning.setStyleSheet("color:#f3bd4f;")
+        l2.addWidget(self.storage_warning)
+        self.storage_edit.textChanged.connect(lambda _text="": self._update_storage_warning())
+        l2.addStretch()
         self.stack.addWidget(page2)
 
         page3 = QWidget(); l3 = QVBoxLayout(page3)
@@ -13986,7 +15817,7 @@ class ProtectionWizard19(QDialog):
         self.summary_label.setTextFormat(Qt.TextFormat.PlainText)
         l4.addWidget(self.summary_label)
         self.first_backup_check = QCheckBox(tr("setup.wizard.first_backup"))
-        self.first_backup_check.setChecked(False)
+        self.first_backup_check.setChecked(True)
         l4.addWidget(self.first_backup_check); l4.addStretch()
         self.stack.addWidget(page4)
 
@@ -14073,6 +15904,12 @@ class ProtectionWizard19(QDialog):
         if value:
             self.storage_edit.setText(value)
 
+    def _update_storage_warning(self) -> None:
+        """Only a hint: copies on the same drive as the originals do not survive a drive failure."""
+        source, storage = self.source_edit.text().strip(), self.storage_edit.text().strip()
+        same = bool(source and storage) and same_volume(source, storage)
+        self.storage_warning.setText(self.tr19("planform.warn.same_disk") if same else "")
+
     def go_back(self) -> None:
         self.show_step(max(0, self.stack.currentIndex() - 1))
 
@@ -14094,6 +15931,7 @@ class ProtectionWizard19(QDialog):
                 self.finish_setup(); return
         except AppError as exc:
             self._warn(exc); return
+        self._update_storage_warning()
         self.show_step(index + 1)
 
     def build_policy(self) -> TriggerPolicy:
@@ -14123,7 +15961,8 @@ class ProtectionWizard19(QDialog):
         try:
             self.created_plan_id = self.controller.save_plan_with_policy(
                 None, name, "", self.source_edit.text(), self.storage_edit.text(),
-                keep, mode, self.build_policy())
+                keep, mode, self.build_policy(),
+                rules_json=default_plan_rules_json(self.source_edit.text()))
         except AppError as exc:
             self._warn(exc); return
         self.start_first_backup = self.first_backup_check.isChecked()
@@ -14341,7 +16180,7 @@ class RestoreSelectedFilesDialog(QDialog):
 
 
 SETTING_HELP_SHOWN = "ui.help_shown"
-HELP_PAGES = (("about", 2), ("add", 3), ("plan", 4), ("restore", 2), ("tray", 3), ("more", 3))
+HELP_PAGES = (("about", 2), ("add", 4), ("plan", 7), ("restore", 5), ("tray", 3), ("more", 3))
 HELP_MOCK_W, HELP_MOCK_H = 700, 270
 
 
@@ -14613,6 +16452,369 @@ class HelpDialog(QDialog):
         return scroll
 
 
+def _save_setting_quietly(repo: "Repository", key: str, value: Any) -> None:
+    try:
+        repo.set_setting(key, value)
+    except AppError:
+        logging.warning("Could not save the setting %s", key, exc_info=True)
+
+
+class Toast(QFrame):
+    """A short message card: a child of the main window, never blocks it, closes on a click or by itself."""
+
+    COLORS = {
+        "info": ("#1d2a44", "#4a6cb5"),
+        "success": ("#17382c", "#3f9d70"),
+        "warning": ("#41351a", "#c99a3b"),
+        "error": ("#46202a", "#c4505f"),
+    }
+
+    def __init__(self, host: QWidget, text: str, kind: str = "info", timeout_ms: int = 5000,
+                 action_text: str = "", action: Callable[[], None] | None = None,
+                 on_close: Callable[["Toast"], None] | None = None) -> None:
+        super().__init__(host)
+        background, border = self.COLORS.get(kind, self.COLORS["info"])
+        self.setObjectName("amviToast")
+        self.setStyleSheet(
+            f"QFrame#amviToast{{background:{background};border:1px solid {border};border-radius:8px;}}"
+            "QLabel{background:transparent;}"
+        )
+        self.setFixedWidth(380)
+        self._closed = False
+        self._on_close = on_close
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(6)
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        layout.addWidget(label)
+        if action_text and action is not None:
+            button = QPushButton(action_text)
+            button.setProperty("role", "ghost")
+            button.clicked.connect(lambda _checked=False: (action(), self.dismiss()))
+            layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.adjustSize()
+        if timeout_ms > 0:
+            QTimer.singleShot(timeout_ms, self.dismiss)
+
+    def mousePressEvent(self, event: Any) -> None:
+        self.dismiss()
+
+    def dismiss(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.hide()
+        self.setParent(None)
+        self.deleteLater()
+        if self._on_close is not None:
+            self._on_close(self)
+
+
+def zoom_stylesheet(base: str, factor: float) -> str:
+    """The application style sheet with every pixel size multiplied by the factor (zoom of the right-hand part)."""
+    def scale(match: "re.Match[str]") -> str:
+        value = int(match.group(1))
+        return f"{max(1, round(value * factor)) if value else 0}px"
+
+    return re.sub(r"(\d+)px", scale, base)
+
+
+class CollapsibleSection(QFrame):
+    """A titled block that can be folded; the title row keeps a one-line summary visible."""
+
+    expanded_changed = Signal(bool)
+
+    def __init__(self, title: str, expanded: bool = True, tip_collapse: str = "", tip_expand: str = "",
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setProperty("role", "surface")
+        self._title = title
+        self._tips = (tip_collapse, tip_expand)
+        self.expanded = bool(expanded)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 6, 12, 8)
+        outer.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.toggle_button = QPushButton()
+        self.toggle_button.setProperty("role", "ghost")
+        self.toggle_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_button.clicked.connect(lambda _checked=False: self.set_expanded(not self.expanded))
+        self.summary = QLabel()
+        self.summary.setProperty("role", "muted")
+        head.addWidget(self.toggle_button)
+        head.addWidget(self.summary, 1)
+        outer.addLayout(head)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(0, 0, 0, 0)
+        self.body_layout.setSpacing(4)
+        outer.addWidget(self.body)
+        self._apply()
+
+    def set_summary(self, text: str) -> None:
+        if text != self.summary.text():
+            self.summary.setText(text)
+
+    def set_expanded(self, value: bool) -> None:
+        value = bool(value)
+        if value == self.expanded:
+            return
+        self.expanded = value
+        self._apply()
+        self.expanded_changed.emit(value)
+
+    def _apply(self) -> None:
+        self.body.setVisible(self.expanded)
+        self.toggle_button.setText(("\u25be" if self.expanded else "\u25b8") + "  " + self._title)
+        self.toggle_button.setToolTip(self._tips[0] if self.expanded else self._tips[1])
+
+
+class VersionChart(QWidget):
+    """Bars: stored size of every version. Line: number of files. Painted directly, no extra libraries."""
+
+    def __init__(self, points: list[tuple[int, int, int, int]], tr: Callable[..., str],
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.points = list(points)  # (sequence_no, created_at_utc_ms, stored_size_bytes, file_count)
+        self._tr = tr
+        self._bars: list[tuple[float, float, int]] = []
+        self.setMinimumHeight(90)
+        self.setMouseTracking(True)
+
+    def set_points(self, points: list[tuple[int, int, int, int]]) -> None:
+        """Repaints only when the data really changed."""
+        points = list(points)
+        if points != self.points:
+            self.points = points
+            self.update()
+
+    def paintEvent(self, event: Any) -> None:
+        from PySide6.QtCore import QPointF, QRectF
+        from PySide6.QtGui import QBrush, QPainter, QPen
+
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            width, height = self.width(), self.height()
+            metrics = self.fontMetrics()
+            left = max(64, metrics.horizontalAdvance("1023.9 MB") + 12)
+            right = max(44, metrics.horizontalAdvance("1000") + 12)
+            top, bottom = 10, max(24, metrics.height() + 8)
+            area_w = max(1, width - left - right)
+            area_h = max(1, height - top - bottom)
+            muted = QColor("#9aa8bc")
+            self._bars = []
+            if len(self.points) < 2:
+                painter.setPen(muted)
+                painter.drawText(QRectF(0, 0, width, height), Qt.AlignmentFlag.AlignCenter, self._tr("chart.empty"))
+                return
+            max_size = max(p[2] for p in self.points) or 1
+            max_files = max(p[3] for p in self.points) or 1
+            count = len(self.points)
+            slot = area_w / count
+            bar_w = max(4.0, min(48.0, slot * 0.6))
+            painter.setPen(QPen(QColor("#303b50"), 1))
+            for step in range(4):
+                y = top + area_h * step / 3
+                painter.drawLine(QPointF(left, y), QPointF(left + area_w, y))
+            painter.setPen(muted)
+            right_align = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            left_align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+            painter.drawText(QRectF(0, top - 7, left - 6, 14), right_align, fmt_size(max_size))
+            painter.drawText(QRectF(0, top + area_h - 7, left - 6, 14), right_align, fmt_size(0))
+            painter.drawText(QRectF(left + area_w + 6, top - 7, right - 6, 14), left_align, str(max_files))
+            painter.drawText(QRectF(left + area_w + 6, top + area_h - 7, right - 6, 14), left_align, "0")
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor("#6d7cff")))
+            label_every = max(1, int(24 / slot) + 1)
+            for index, (sequence_no, _created, size, _files) in enumerate(self.points):
+                x = left + slot * index + (slot - bar_w) / 2
+                bar_h = area_h * size / max_size
+                painter.drawRoundedRect(QRectF(x, top + area_h - bar_h, bar_w, max(1.0, bar_h)), 3, 3)
+                self._bars.append((x, bar_w, index))
+                if index % label_every == 0:
+                    painter.setPen(muted)
+                    painter.drawText(QRectF(x - 10, top + area_h + 4, bar_w + 20, 16),
+                                     Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, str(sequence_no))
+                    painter.setPen(Qt.PenStyle.NoPen)
+            line_points = [
+                QPointF(left + slot * i + slot / 2, top + area_h - area_h * p[3] / max_files)
+                for i, p in enumerate(self.points)
+            ]
+            painter.setPen(QPen(QColor("#ffbb55"), 2))
+            for first, second in zip(line_points, line_points[1:]):
+                painter.drawLine(first, second)
+            painter.setBrush(QBrush(QColor("#ffbb55")))
+            for point in line_points:
+                painter.drawEllipse(point, 3, 3)
+        finally:
+            painter.end()
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        x = event.position().x()
+        for bar_x, bar_w, index in self._bars:
+            if bar_x - 4 <= x <= bar_x + bar_w + 4:
+                sequence_no, created, size, files = self.points[index]
+                QToolTip.showText(
+                    event.globalPosition().toPoint(),
+                    self._tr("chart.tip", n=sequence_no, date=fmt_time(created), size=fmt_size(size), files=files),
+                    self,
+                )
+                return
+        QToolTip.hideText()
+
+
+class ChangesChart(QWidget):
+    """Stacked bars per version: files added, changed and removed since the previous version."""
+
+    PALETTE = (("#4fca8a", "added"), ("#ffbb55", "changed"), ("#ef6974", "removed"))
+
+    def __init__(self, rows: list[dict[str, Any]], tr: Callable[..., str], loading: bool = False,
+                 parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.rows = list(rows)[-30:]
+        self._tr = tr
+        self._loading = loading
+        self._bars: list[tuple[float, float, int]] = []
+        self.setMinimumHeight(90)
+        self.setMouseTracking(True)
+
+    def set_rows(self, rows: list[dict[str, Any]], loading: bool = False) -> None:
+        """Repaints only when the data really changed."""
+        rows = list(rows)[-30:]
+        if rows != self.rows or loading != self._loading:
+            self.rows = rows
+            self._loading = loading
+            self.update()
+
+    def paintEvent(self, event: Any) -> None:
+        from PySide6.QtCore import QPointF, QRectF
+        from PySide6.QtGui import QBrush, QPainter, QPen
+
+        painter = QPainter(self)
+        try:
+            width, height = self.width(), self.height()
+            metrics = self.fontMetrics()
+            left = max(64, metrics.horizontalAdvance("1000") + 14)
+            right, top, bottom = 16, max(22, metrics.height() + 8), max(22, metrics.height() + 8)
+            area_w = max(1, width - left - right)
+            area_h = max(1, height - top - bottom)
+            muted = QColor("#9aa8bc")
+            self._bars = []
+            if not self.rows:
+                painter.setPen(muted)
+                painter.drawText(
+                    QRectF(0, 0, width, height), Qt.AlignmentFlag.AlignCenter,
+                    self._tr("mydata.counting" if self._loading else "chart.empty"),
+                )
+                return
+            totals = [r["added"] + r["changed"] + r["removed"] for r in self.rows]
+            peak = max(totals) or 1
+            count = len(self.rows)
+            slot = area_w / count
+            bar_w = max(4.0, min(40.0, slot * 0.6))
+            painter.setPen(QPen(QColor("#303b50"), 1))
+            painter.drawLine(QPointF(left, top + area_h), QPointF(left + area_w, top + area_h))
+            painter.setPen(muted)
+            painter.drawText(QRectF(0, top - 7, left - 6, 14),
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(peak))
+            legend_x = left
+            for color, key in self.PALETTE:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor(color)))
+                painter.drawRect(QRectF(legend_x, 4, 9, 9))
+                painter.setPen(muted)
+                label = self._tr("chart.legend_" + key)
+                painter.drawText(QRectF(legend_x + 13, 0, 110, 16),
+                                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
+                legend_x += 120
+            label_every = max(1, int(24 / slot) + 1)
+            for index, row in enumerate(self.rows):
+                x = left + slot * index + (slot - bar_w) / 2
+                y = top + area_h
+                painter.setPen(Qt.PenStyle.NoPen)
+                for color, key in self.PALETTE:
+                    part_h = area_h * row[key] / peak
+                    if part_h > 0:
+                        y -= part_h
+                        painter.setBrush(QBrush(QColor(color)))
+                        painter.drawRect(QRectF(x, y, bar_w, max(1.0, part_h)))
+                if totals[index] == 0:
+                    painter.setPen(QPen(QColor("#4a5670"), 2))
+                    painter.drawLine(QPointF(x, top + area_h - 1), QPointF(x + bar_w, top + area_h - 1))
+                self._bars.append((x, bar_w, index))
+                if index % label_every == 0:
+                    painter.setPen(muted)
+                    painter.drawText(QRectF(x - 10, top + area_h + 3, bar_w + 20, 16),
+                                     Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                                     str(row.get("sequence_no", "")))
+        finally:
+            painter.end()
+
+    def mouseMoveEvent(self, event: Any) -> None:
+        x = event.position().x()
+        for bar_x, bar_w, index in self._bars:
+            if bar_x - 4 <= x <= bar_x + bar_w + 4:
+                row = self.rows[index]
+                QToolTip.showText(
+                    event.globalPosition().toPoint(),
+                    self._tr("chart.changes_tip", n=row.get("sequence_no", ""),
+                             date=fmt_time(row.get("created_at_utc_ms")),
+                             added=row["added"], changed=row["changed"], removed=row["removed"]),
+                    self,
+                )
+                return
+        QToolTip.hideText()
+
+
+class PlanSizesChart(QWidget):
+    """Horizontal bars: stored size of every protected dataset."""
+
+    ROW_HEIGHT = 28
+
+    def __init__(self, items: list[tuple[str, int]], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.items = list(items)
+        self.setFixedHeight(max(40, self.ROW_HEIGHT * len(self.items) + 8))
+
+    def paintEvent(self, event: Any) -> None:
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QBrush, QFontMetrics, QPainter
+
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            peak = max((size for _name, size in self.items), default=0) or 1
+            name_w, value_w = 190, 90
+            bar_x = name_w + 8
+            bar_max = max(10, self.width() - bar_x - value_w - 8)
+            metrics = QFontMetrics(painter.font())
+            for index, (name, size) in enumerate(self.items):
+                y = 4 + index * self.ROW_HEIGHT
+                painter.setPen(QColor("#cdd6e6"))
+                painter.drawText(
+                    QRectF(0, y, name_w, self.ROW_HEIGHT - 6),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    metrics.elidedText(name, Qt.TextElideMode.ElideRight, name_w),
+                )
+                bar = max(2.0, bar_max * size / peak)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(QColor("#6d7cff")))
+                painter.drawRoundedRect(QRectF(bar_x, y + 3, bar, self.ROW_HEIGHT - 12), 3, 3)
+                painter.setPen(QColor("#9aa8bc"))
+                painter.drawText(
+                    QRectF(bar_x + bar + 6, y, value_w, self.ROW_HEIGHT - 6),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    fmt_size(size),
+                )
+        finally:
+            painter.end()
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -14661,10 +16863,34 @@ class MainWindow(QMainWindow):
         self._search_refresh_timer.setInterval(150)
         self._search_refresh_timer.timeout.connect(self._flush_search_refresh)
 
+        try:
+            stored_zoom = int(self.controller.repo.get_setting(SETTING_UI_ZOOM, ZOOM_DEFAULT))
+        except (AppError, TypeError, ValueError):
+            stored_zoom = ZOOM_DEFAULT
+        self._zoom = min(max(stored_zoom, ZOOM_MIN), ZOOM_MAX)
+        self._plan_page: dict[str, Any] | None = None
+        self._version_row_sigs: dict[str, tuple] = {}
+        self._plans_sig: tuple | None = None
+        self._overview_sets_sig: tuple | None = None
+        self._verify_batch: dict[str, Any] | None = None
+        self._batch_refresh_timer = QTimer(self)
+        self._batch_refresh_timer.setSingleShot(True)
+        self._batch_refresh_timer.setInterval(BATCH_REFRESH_MS)
+        self._batch_refresh_timer.timeout.connect(self._flush_batch_refresh)
+        self._zoom_timer = QTimer(self)
+        self._zoom_timer.setSingleShot(True)
+        self._zoom_timer.setInterval(ZOOM_APPLY_DELAY_MS)
+        self._zoom_timer.timeout.connect(self._apply_zoom_now)
+        self._progress_pending = False
+        self._progress_delay_timer = QTimer(self)
+        self._progress_delay_timer.setSingleShot(True)
+        self._progress_delay_timer.setInterval(PROGRESS_REVEAL_MS)
+        self._progress_delay_timer.timeout.connect(self._reveal_progress)
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.setMinimumSize(780, 540)
         self.resize(1280, 820)
         self._build_ui()
+        self._build_zoom_controls()
         self._path_drop = PathDropTarget(
             self, controller.i18n, "source", self._open_protection_for_path,
             allow_multiple=True, on_many=self._drop_many_sources,
@@ -14676,6 +16902,8 @@ class MainWindow(QMainWindow):
         self.controller.operation_finished.connect(
             self.on_finished
         )
+        self.controller.queue_changed.connect(self.update_queue_status)
+        self.controller.background_query_finished.connect(self._stats_loaded)
         self.controller.shutdown_finished.connect(self._cancel_ui_refresh)
         self.controller.shutdown_finished.connect(
             self._shutdown_ready
@@ -14775,6 +17003,7 @@ class MainWindow(QMainWindow):
         more_button = QPushButton(tr("overview.more"))
         more_button.setProperty("role", "ghost")
         more_menu = QMenu(more_button)
+        more_menu.addAction(tr("setup.wizard.title"), self.guided_setup19)
         more_menu.addAction(tr("overview.advanced_plan"), self.new_plan_advanced)
         more_menu.addAction(tr("app.health_center"), self.show_health_center)
         more_button.setMenu(more_menu)
@@ -14883,6 +17112,10 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         splitter.addWidget(self.stack)
+        self._plans_sig = None
+        self._overview_sets_sig = None
+        self._plan_page = None
+        self._apply_zoom_style()
         splitter.setSizes([300, 940])
         splitter.setChildrenCollapsible(False)
 
@@ -14964,6 +17197,17 @@ class MainWindow(QMainWindow):
         self.detail_scroll.setWidget(self.detail_view)
         self.stack.addWidget(self.detail_scroll)
 
+        self.my_data_scroll = QScrollArea()
+        self.my_data_scroll.setWidgetResizable(True)
+        self.my_data_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.my_data_view = QWidget()
+        self.my_data_layout = QVBoxLayout(self.my_data_view)
+        self.my_data_layout.setContentsMargins(24, 18, 24, 18)
+        self.my_data_layout.setSpacing(14)
+        self.my_data_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.my_data_scroll.setWidget(self.my_data_view)
+        self.stack.addWidget(self.my_data_scroll)
+
         self.progress_frame = QFrame(self)
         self.progress_frame.setStyleSheet("background:#10141bee;")
         progress_layout = QVBoxLayout(self.progress_frame)
@@ -15005,6 +17249,7 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "progress_frame"):
             self._place_progress19()
+        self._place_toasts()
 
     def _health_refresh_loaded(
         self,
@@ -15077,6 +17322,8 @@ class MainWindow(QMainWindow):
 
         if self.current_plan_id:
             self.show_plan_detail(self.current_plan_id)
+        elif getattr(self, "my_data_scroll", None) is not None and self.stack.currentWidget() is self.my_data_scroll:
+            self.build_my_data19(force=False)
         elif self.stack.currentWidget() in (self.empty_view, self.overview_view):
             self.stack.setCurrentWidget(
                 self.overview_view
@@ -15192,17 +17439,13 @@ class MainWindow(QMainWindow):
         self.health_fix19.setVisible(bool(errors or warnings))
 
     def refresh_plans(self) -> None:
-        clear_layout_recursively(self.plans_layout)
-        self.plan_cards.clear()
-
+        tr = self.controller.i18n.tr
         search = self.search_edit.text().strip().casefold()
-
         summaries = (
             self.controller.repo.plan_summaries(False)
             + self.controller.repo.plan_summaries(True)
         )
         self.search_edit.setVisible(len(summaries) > 5 or bool(search))
-
         summaries = [
             item
             for item in summaries
@@ -15212,48 +17455,54 @@ class MainWindow(QMainWindow):
                 or search in item.source_path.casefold()
             )
         ]
-
-        if not summaries:
-            self.plans_layout.addWidget(
-                EmptyState(
-                    self.controller.i18n.tr("main.no_plans"),
-                    self.controller.i18n.tr(
-                        "main.no_plans_detail"
-                    ),
+        rows = [(item, self.controller.cached_plan_health(item.id)) for item in summaries]
+        signature = (
+            search, self.current_plan_id, self.controller.i18n.language,
+            tuple(
+                (
+                    item.id, item.display_name, item.source_path, item.state, item.snapshot_count,
+                    item.last_snapshot_at_utc_ms, item.last_operation_state, health.state, health.detail,
+                    health.committed_snapshot_count, health.last_snapshot_at_utc_ms,
+                    health.last_operation_state, health.active_issue_count,
                 )
+                for item, health in rows
+            ),
+        )
+        if signature == self._plans_sig and (self.plan_cards or not rows):
+            return
+        self._plans_sig = signature
+
+        def health_view(health: PlanHealth) -> PlanHealth:
+            return PlanHealth(
+                plan_id=health.plan_id,
+                state=health.state,
+                title=tr(f"health.state.{health.state}"),
+                detail=health.detail,
+                source_available=health.source_available,
+                storage_available=health.storage_available,
+                committed_snapshot_count=health.committed_snapshot_count,
+                last_snapshot_at_utc_ms=health.last_snapshot_at_utc_ms,
+                last_operation_state=health.last_operation_state,
+                active_issue_count=health.active_issue_count,
+            )
+
+        if rows and list(self.plan_cards) == [item.id for item, _health in rows]:
+            for summary, health in rows:
+                self.plan_cards[summary.id].update_data(
+                    summary, health_view(health), summary.id == self.current_plan_id)
+            return
+
+        clear_layout_recursively(self.plans_layout)
+        self.plan_cards.clear()
+
+        if not rows:
+            self.plans_layout.addWidget(
+                EmptyState(tr("main.no_plans"), tr("main.no_plans_detail"))
             )
             return
 
-        for summary in summaries:
-            health = self.controller.cached_plan_health(
-                summary.id
-            )
-
-            card = PlanCard(
-                summary,
-                PlanHealth(
-                    plan_id=health.plan_id,
-                    state=health.state,
-                    title=self.controller.i18n.tr(
-                        f"health.state.{health.state}"
-                    ),
-                    detail=health.detail,
-                    source_available=health.source_available,
-                    storage_available=health.storage_available,
-                    committed_snapshot_count=(
-                        health.committed_snapshot_count
-                    ),
-                    last_snapshot_at_utc_ms=(
-                        health.last_snapshot_at_utc_ms
-                    ),
-                    last_operation_state=(
-                        health.last_operation_state
-                    ),
-                    active_issue_count=health.active_issue_count,
-                ),
-                summary.id == self.current_plan_id,
-            )
-
+        for summary, health in rows:
+            card = PlanCard(summary, health_view(health), summary.id == self.current_plan_id)
             card.clicked.connect(self.select_plan_by_id)
             self.plan_cards[summary.id] = card
             self.plans_layout.addWidget(card)
@@ -15264,11 +17513,26 @@ class MainWindow(QMainWindow):
         self.current_plan_id = plan_id
         self.show_plan_detail(plan_id)
         self.refresh_plans()
+        self._renew_health_if_stale()
+
+    def _renew_health_if_stale(self) -> None:
+        """An expired health verdict is renewed by the worker quietly; the screen keeps the last known state."""
+        if self._health_refresh_operation_id is not None or not self._ui_refresh_allowed():
+            return
+        try:
+            if not self.controller.health_cache_is_stale():
+                return
+        except AppError:
+            return
+        operation_id = self.controller.queue_health_refresh()
+        if operation_id is not None:
+            self._health_refresh_operation_id = operation_id
 
     def clear_detail(self) -> None:
         clear_layout_recursively(self.detail_layout)
         self.versions_table = None
         self.bulk_panel = None
+        self._plan_page = None
 
     def automation_summary_text(self, plan: PlanDetails) -> str:
         tr = self.controller.i18n.tr
@@ -15336,6 +17600,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, tr("dialog.operation_failed"), self.controller.i18n.error_message(exc))
 
     def show_plan_detail(self, plan_id: str) -> None:
+        if self._update_plan_page(plan_id):
+            return
         self.clear_detail()
         try:
             plan = self.controller.repo.plan_details(plan_id)
@@ -15350,18 +17616,19 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.detail_scroll)
         self.set_nav19("data")
 
+        committed = self.controller.repo.available_snapshots(plan_id)
+        values = self._plan_page_values(plan, health, committed)
+        page: dict[str, Any] = {"plan_id": plan_id, "section": None, "health_detail": None}
+
         header = QHBoxLayout()
-        name = QLabel(plan.display_name)
-        name.setProperty("role", "title")
-        header.addWidget(name)
+        page["title"] = QLabel(values["title"])
+        page["title"].setProperty("role", "title")
+        header.addWidget(page["title"])
         header.addStretch()
-        header.addWidget(
-            StatusBadge(
-                health.state,
-                tr(f"health.state.{health.state}"),
-            )
-        )
-        if self.controller.source_confirmation_required(plan_id):
+        page["badge"] = StatusBadge(*values["badge"])
+        page["badge_value"] = values["badge"]
+        header.addWidget(page["badge"])
+        if values["confirm_required"]:
             header.addWidget(self.make_button(
                 tr("source.confirm"), lambda: self.confirm_source_identity(plan_id), role="danger",
             ))
@@ -15374,45 +17641,33 @@ class MainWindow(QMainWindow):
         )
         self.detail_layout.addLayout(header)
 
-        health_detail = QLabel(
-            self.controller.i18n.health_detail(health.state)
-        )
+        health_detail = QLabel(values["health_detail"])
         health_detail.setProperty("role", "muted")
         health_detail.setWordWrap(True)
+        page["health_detail"] = health_detail
         self.detail_layout.addWidget(health_detail)
+        if not values["health_detail"]:
+            health_detail.hide()  # only after it has a parent: showing a parentless widget opens a tiny window
 
         info = QFrame()
         info.setProperty("role", "surface")
         info_layout = QVBoxLayout(info)
-        info_layout.setContentsMargins(12, 10, 12, 10)
-
-        mode = tr(
-            "plan.mode.direct"
-            if plan.storage_mode == StorageMode.DIRECT.value
-            else "plan.mode.zip"
-        )
-        info_lines = (
-            tr("plan.source", path=plan.source_path),
-            tr("plan.storage", path=plan.storage_path),
-            tr("plan.mode", mode=mode),
-            (
-                tr("plan.keep", count=plan.keep_last_n)
-                if plan.retention_mode == RETENTION_MODE_COUNT
-                else tr("plan.retention_time", daily=plan.retention_daily,
-                        weekly=plan.retention_weekly, monthly=plan.retention_monthly)
-            ),
-            self.automation_summary_text(plan),
-            self.pending_automation_text(plan),
-            tr(
-                "plan.last_auto",
-                time=fmt_time(plan.last_auto_backup_at_utc_ms),
-            ),
-        )
-        for text in (info_lines[0], info_lines[1], info_lines[4], info_lines[5], info_lines[6]):
-            label = QLabel(text)
-            label.setWordWrap(True)
-            info_layout.addWidget(label)
-        technical = QLabel(info_lines[2] + "\n" + info_lines[3])
+        info_layout.setContentsMargins(12, 8, 12, 8)
+        info_layout.setSpacing(4)
+        page["paths"] = QLabel(values["paths"])
+        page["paths"].setWordWrap(True)
+        page["paths"].setToolTip(values["paths_tip"])
+        info_layout.addWidget(page["paths"])
+        page["auto"] = []
+        for auto_text in values["auto"]:
+            auto_label = QLabel(auto_text)
+            auto_label.setWordWrap(True)
+            page["auto"].append(auto_label)
+            info_layout.addWidget(auto_label)
+            if not auto_text:
+                auto_label.hide()
+        technical = QLabel(values["technical"])
+        page["technical"] = technical
         technical.setWordWrap(True); technical.setProperty("role", "muted"); technical.hide()
         technical_toggle = QPushButton(tr("home.tech_show")); technical_toggle.setProperty("role", "ghost")
         technical_toggle.setCheckable(True)
@@ -15422,71 +17677,77 @@ class MainWindow(QMainWindow):
         info_layout.addWidget(technical)
         self.detail_layout.addWidget(info)
 
-        committed = self.controller.repo.available_snapshots(plan_id)
-        storage_available = health.storage_available
-        storage_free_bytes = self.controller.cached_storage_free_bytes(
-            plan_id
-        )
         metrics = QHBoxLayout()
-        metrics.addWidget(
-            MetricCard(
-                tr("metric.last_version"),
-                fmt_time(health.last_snapshot_at_utc_ms),
-                tr("metric.total", count=len(committed)),
-            ),
-            1,
-        )
-        metrics.addWidget(
-            MetricCard(
-                tr("metric.size"),
-                fmt_size(
-                    sum(item.stored_size_bytes for item in committed)
-                ),
-            ),
-            1,
-        )
-        metrics.addWidget(
-            MetricCard(
-                tr("metric.free"),
-                    (
-                        fmt_size(storage_free_bytes or 0)
-                        if storage_available
-                        else tr("metric.unavailable")
-                    )
-            ),
-            1,
-        )
+        page["metrics"] = []
+        for caption, value in values["metrics"]:
+            chip = QLabel(self._metric_html(caption, value))
+            chip.setTextFormat(Qt.TextFormat.RichText)
+            page["metrics"].append(chip)
+            metrics.addWidget(chip)
+        metrics.addStretch()
         self.detail_layout.addLayout(metrics)
 
+        if committed:
+            try:
+                collapsed = self.controller.repo.get_bool_setting(SETTING_CHART_COLLAPSED, False)
+            except AppError:
+                collapsed = False
+            section = CollapsibleSection(
+                tr("chart.section"), not collapsed, tr("chart.toggle_hide"), tr("chart.toggle_show"))
+            section.set_summary(values["chart_summary"])
+            section.expanded_changed.connect(
+                lambda opened: _save_setting_quietly(self.controller.repo, SETTING_CHART_COLLAPSED, not opened))
+            charts = QHBoxLayout()
+            charts.setSpacing(12)
+            size_column = QVBoxLayout()
+            size_title = QLabel(tr("chart.title"))
+            size_title.setProperty("role", "muted")
+            size_column.addWidget(size_title)
+            page["size_chart"] = VersionChart(self._chart_points(committed), tr)
+            page["size_chart"].setFixedHeight(self._px(110))
+            size_column.addWidget(page["size_chart"])
+            changes_column = QVBoxLayout()
+            changes_title = QLabel(tr("chart.changes_title"))
+            changes_title.setProperty("role", "muted")
+            changes_column.addWidget(changes_title)
+            stats_rows = self._stats_rows(plan_id)
+            page["changes_chart"] = ChangesChart(stats_rows or [], tr, loading=stats_rows is None)
+            page["changes_chart"].setFixedHeight(self._px(110))
+            changes_column.addWidget(page["changes_chart"])
+            charts.addLayout(size_column, 1)
+            charts.addLayout(changes_column, 1)
+            section.body_layout.addLayout(charts)
+            page["section"] = section
+            self.detail_layout.addWidget(section)
+            self._ensure_stats(plan_id, committed)
+
         actions = FlowLayout(spacing=8)
-        action_font = "font-size:14px;font-weight:600;padding:8px 20px;"
+        action_font = f"font-size:{self._px(14)}px;font-weight:600;padding:{self._px(8)}px {self._px(20)}px;"
         backup_button = self.make_button(tr("home.backup_now"), lambda: self.queue_backup(plan_id), primary=True)
-        backup_button.setMinimumHeight(40)
+        backup_button.setMinimumHeight(self._px(40))
         backup_button.setStyleSheet(action_font)
         backup_button.setToolTip(tr("home.tile_backup_tip"))
         restore_button = self.make_button(
             tr("home.restore"),
             lambda: (setattr(self, "_recovery_preselect19", plan_id), self.show_recovery_center19()))
-        restore_button.setMinimumHeight(40)
+        restore_button.setMinimumHeight(self._px(40))
         restore_button.setStyleSheet(action_font)
         restore_button.setToolTip(tr("home.tile_restore_tip"))
         actions.addWidget(backup_button)
         actions.addWidget(restore_button)
-        deletion_pending = self.controller.repo.plan_deletion_job(plan_id) is not None
-        if self.controller.repo.needs_recovery_for_plan(plan_id) and not deletion_pending:
+        if values["recovery_button"]:
             recover_button = self.make_button(
                 tr("health.recover"), lambda: self.start_recovery(plan_id), role="danger")
-            recover_button.setMinimumHeight(40)
+            recover_button.setMinimumHeight(self._px(40))
             actions.addWidget(recover_button)
         for label_key, callback, role in (
-            ("action.force_version", lambda: self.queue_backup(plan_id, True), None),
-            ("action.verify_latest", lambda: self.verify_latest(plan_id), None),
+            ("action.verify_all", lambda: self.verify_all(plan_id), None),
             ("action.archive", lambda: self.archive_plan(plan_id), None),
             ("plan_delete.action",
              lambda: self.delete_plan_data(plan_id), "danger"),
         ):
             button = self.make_button(tr(label_key), callback, role=role) if role else self.make_button(tr(label_key), callback)
-            button.setMinimumHeight(40)
+            button.setMinimumHeight(self._px(40))
             actions.addWidget(button)
         actions_holder = QWidget()
         actions_holder.setLayout(actions)
@@ -15522,7 +17783,7 @@ class MainWindow(QMainWindow):
         self.versions_table.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.versions_table.setWordWrap(False)
         header_view.setStretchLastSection(True)
-        self.versions_table.verticalHeader().setDefaultSectionSize(48)
+        self.versions_table.verticalHeader().setDefaultSectionSize(self._px(48))
         self.versions_table.verticalHeader().setVisible(False)
         self.versions_table.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers
@@ -15531,9 +17792,9 @@ class MainWindow(QMainWindow):
             QAbstractItemView.SelectionBehavior.SelectRows
         )
         self.versions_table.setAlternatingRowColors(True)
-        self._versions_sig19 = self.versions_signature19(plan_id)
+        self._versions_sig19 = self.versions_signature19(plan_id, committed)
         self.populate_versions(plan_id, committed)
-        self.versions_table.setMinimumHeight(min(560, max(250, 40 + 48 * len(committed))))
+        self.versions_table.setMinimumHeight(self._px(min(560, max(250, 40 + 48 * len(committed)))))
         self.versions_table.setSizePolicy(
             QSizePolicy.Policy.Expanding,
             QSizePolicy.Policy.Expanding,
@@ -15565,18 +17826,25 @@ class MainWindow(QMainWindow):
         self.bulk_panel.hide()
         self.detail_layout.addWidget(self.bulk_panel)
 
-    def versions_signature19(self, plan_id: str) -> tuple:
+        page["table"] = self.versions_table
+        page["action_buttons"] = actions_holder.findChildren(QPushButton)
+        page["styled_buttons"] = [button for button in page["action_buttons"] if button.styleSheet()]
+        page["key"] = self._plan_page_key(plan, health, values)
+        self._plan_page = page
+
+    def versions_signature19(self, plan_id: str, snapshots: list[SnapshotInfo] | None = None) -> tuple:
+        if snapshots is None:
+            snapshots = self.controller.repo.available_snapshots(plan_id)
         return tuple(
             (item.id, item.state, item.verified_at_utc_ms, bool(item.pinned))
-            for item in self.controller.repo.available_snapshots(plan_id)
+            for item in snapshots
         )
 
     def sync_versions19(self) -> None:
         plan_id = self.current_plan_id
-        if (not plan_id or not self._ui_refresh_allowed()
+        if (not plan_id or not self._ui_refresh_allowed() or not self.isVisible()
                 or self.stack.currentWidget() is not self.detail_scroll
-                or QApplication.activePopupWidget() is not None
-                or not getattr(self, "bulk_panel", QWidget()).isHidden()):
+                or QApplication.activePopupWidget() is not None):
             return
         try:
             signature = self.versions_signature19(plan_id)
@@ -15591,8 +17859,70 @@ class MainWindow(QMainWindow):
         snapshots: list[SnapshotInfo],
     ) -> None:
         self.versions_table.setRowCount(len(snapshots))
-        tr = self.controller.i18n.tr
+        stats = {item.get("snapshot_id"): item for item in (self._stats_rows(plan_id) or [])}
+        self._version_row_sigs = {}
+        for row, snapshot in enumerate(snapshots):
+            self.fill_version_row(row, snapshot, snapshots, stats)
+            self._version_row_sigs[snapshot.id] = self._version_row_sig(snapshots, row, stats)
 
+    def _version_row_sig(self, snapshots: list[SnapshotInfo], row: int, stats: dict[str, Any]) -> tuple:
+        snapshot = snapshots[row]
+        stat = stats.get(snapshot.id)
+        return (
+            snapshot.id, snapshot.sequence_no, snapshot.state, snapshot.verification_state,
+            snapshot.verified_at_utc_ms, bool(snapshot.pinned), snapshot.stored_size_bytes, snapshot.file_count,
+            self._size_with_delta(snapshots, row), self._files_with_changes(snapshot, stat),
+            bool(stat and stat.get("base") and not (stat["added"] or stat["changed"] or stat["removed"])),
+        )
+
+    def _row_checkbox(self, row: int) -> QCheckBox | None:
+        holder = self.versions_table.cellWidget(row, 0)
+        return holder.findChild(QCheckBox) if holder is not None else None
+
+    def _row_snapshot_id(self, row: int) -> str:
+        box = self._row_checkbox(row)
+        return str(box.property("snapshot_id")) if box is not None else ""
+
+    def sync_version_rows(self, plan_id: str, snapshots: list[SnapshotInfo]) -> None:
+        """Adds, removes and refreshes only the rows that really changed; the rest of the table is left alone."""
+        table = self.versions_table
+        stats = {item.get("snapshot_id"): item for item in (self._stats_rows(plan_id) or [])}
+        wanted = [item.id for item in snapshots]
+        checked = set(self.selected_snapshot_ids())
+        signatures = self._version_row_sigs
+        for row in reversed(range(table.rowCount())):
+            if self._row_snapshot_id(row) not in wanted:
+                table.removeRow(row)
+        for index, snapshot in enumerate(snapshots):
+            signature = self._version_row_sig(snapshots, index, stats)
+            if index < table.rowCount() and self._row_snapshot_id(index) == snapshot.id:
+                if signatures.get(snapshot.id) == signature:
+                    continue
+            else:
+                for row in range(index, table.rowCount()):
+                    if self._row_snapshot_id(row) == snapshot.id:
+                        table.removeRow(row)
+                        break
+                table.insertRow(index)
+            self.fill_version_row(index, snapshot, snapshots, stats)
+            signatures[snapshot.id] = signature
+            if snapshot.id in checked:
+                box = self._row_checkbox(index)
+                if box is not None:
+                    box.setChecked(True)
+        for stale in set(signatures) - set(wanted):
+            del signatures[stale]
+        table.setMinimumHeight(self._px(min(560, max(250, 40 + 48 * len(snapshots)))))
+        self.update_bulk_panel()
+
+    def fill_version_row(
+        self,
+        row: int,
+        snapshot: SnapshotInfo,
+        snapshots: list[SnapshotInfo],
+        stats_by_snapshot: dict[str, Any],
+    ) -> None:
+        tr = self.controller.i18n.tr
         mode_names = {
             StorageMode.DIRECT.value: tr("versions.mode.direct"),
             StorageMode.ZIP.value: "ZIP",
@@ -15602,135 +17932,141 @@ class MainWindow(QMainWindow):
             "passed": "#4fca8a",
             "failed": "#ef6974",
         }
+        checkbox = QCheckBox()
+        checkbox.setProperty("snapshot_id", snapshot.id)
+        checkbox.setEnabled(
+            snapshot.state == "committed" and not snapshot.pinned
+        )
+        checkbox.stateChanged.connect(self.update_bulk_panel)
 
-        for row, snapshot in enumerate(snapshots):
-            checkbox = QCheckBox()
-            checkbox.setProperty("snapshot_id", snapshot.id)
-            checkbox.setEnabled(
-                snapshot.state == "committed" and not snapshot.pinned
-            )
-            checkbox.stateChanged.connect(self.update_bulk_panel)
+        checkbox_holder = QWidget()
+        checkbox_layout = QHBoxLayout(checkbox_holder)
+        checkbox_layout.setContentsMargins(0, 0, 0, 0)
+        checkbox_layout.setAlignment(
+            Qt.AlignmentFlag.AlignCenter
+        )
+        checkbox_layout.addWidget(checkbox)
+        self.versions_table.setCellWidget(row, 0, checkbox_holder)
 
-            checkbox_holder = QWidget()
-            checkbox_layout = QHBoxLayout(checkbox_holder)
-            checkbox_layout.setContentsMargins(0, 0, 0, 0)
-            checkbox_layout.setAlignment(
-                Qt.AlignmentFlag.AlignCenter
-            )
-            checkbox_layout.addWidget(checkbox)
-            self.versions_table.setCellWidget(row, 0, checkbox_holder)
-
-            for column, value in (
-                (1, str(snapshot.sequence_no)),
-                (2, fmt_time(snapshot.created_at_utc_ms)),
-                (
-                    3,
-                    mode_names.get(
-                        snapshot.storage_mode,
-                        snapshot.storage_mode,
-                    ),
+        for column, value in (
+            (1, str(snapshot.sequence_no)),
+            (2, fmt_time(snapshot.created_at_utc_ms)),
+            (
+                3,
+                mode_names.get(
+                    snapshot.storage_mode,
+                    snapshot.storage_mode,
                 ),
-                (4, fmt_size(snapshot.stored_size_bytes)),
-                (5, str(snapshot.file_count)),
-            ):
-                self.versions_table.setItem(
-                    row,
-                    column,
-                    QTableWidgetItem(value),
-                )
-
-            state_key = f"versions.state.{snapshot.state}"
-            state_text = (
-                tr(state_key)
-                if state_key in TRANSLATIONS[Language.ENGLISH.value]
-                else snapshot.state
-            )
-
-            if snapshot.pinned:
-                state_text += f" · {tr('versions.state.pinned')}"
-
-            state_item = QTableWidgetItem(state_text)
-
-            if snapshot.state == "committed":
-                state_item.setForeground(QColor("#4fca8a"))
-            elif snapshot.state in {
-                "corrupted",
-                "needs_recovery",
-            }:
-                state_item.setForeground(QColor("#ef6974"))
-
-            self.versions_table.setItem(row, 6, state_item)
-
-            verification_key = (
-                f"versions.verify.{snapshot.verification_state}"
-            )
-            verification_text = (
-                tr(verification_key)
-                if verification_key
-                in TRANSLATIONS[Language.ENGLISH.value]
-                else snapshot.verification_state
-            )
-
-            verification_item = QTableWidgetItem(
-                verification_text
-            )
-            verification_item.setForeground(
-                QColor(
-                    verification_colors.get(
-                        snapshot.verification_state,
-                        "#9aa8bc",
-                    )
-                )
-            )
+            ),
+            (4, self._size_with_delta(snapshots, row)),
+            (5, self._files_with_changes(snapshot, stats_by_snapshot.get(snapshot.id))),
+        ):
             self.versions_table.setItem(
                 row,
-                7,
-                verification_item,
+                column,
+                QTableWidgetItem(value),
             )
 
-            holder = QWidget()
-            actions = QHBoxLayout(holder)
-            actions.setContentsMargins(4, 4, 4, 4)
-            actions.setSpacing(6)
+        state_key = f"versions.state.{snapshot.state}"
+        state_text = (
+            tr(state_key)
+            if state_key in TRANSLATIONS[Language.ENGLISH.value]
+            else snapshot.state
+        )
 
-            if snapshot.state == "committed":
-                sid = snapshot.id
-                restore = QPushButton(tr("snapshot.restore"))
-                restore.setToolTip(tr("snapshot.restore_tooltip"))
-                restore.setProperty("primary", True)
-                restore.setCursor(Qt.CursorShape.PointingHandCursor)
-                restore.setMinimumSize(110, 32)
-                restore.clicked.connect(
-                    lambda _checked=False, snapshot_id=sid: self.queue_restore(snapshot_id))
-                more = QPushButton(tr("versions.row_more"))
-                more.setProperty("role", "ghost")
-                more.setCursor(Qt.CursorShape.PointingHandCursor)
-                more.setMinimumSize(110, 32)
-                menu = QMenu(more)
-                restore_to_action = menu.addAction(
-                    tr("snapshot.restore_to"),
-                    lambda _c=False, snapshot_id=sid: self.restore_to_directory(snapshot_id))
-                restore_to_action.setToolTip(tr("snapshot.restore_to_tooltip"))
-                menu.setToolTipsVisible(True)
-                if snapshot.source_kind == SourceKind.FOLDER.value:
-                    menu.addAction(tr("snapshot.restore_selected"),
-                                   lambda _c=False, snapshot_id=sid: self.restore_selected_files(snapshot_id))
-                if snapshot.source_kind == SourceKind.FILE.value:
-                    menu.addAction(tr("snapshot.replace_file"),
-                                   lambda _c=False, snapshot_id=sid: self.replace_original_file(snapshot_id))
-                menu.addSeparator()
-                menu.addAction(tr("recovery.test_button"), lambda _c=False, snapshot_id=sid: self.queue_test_restore19(snapshot_id))
-                menu.addAction(tr("snapshot.verify"), lambda _c=False, snapshot_id=sid: self.queue_verify(snapshot_id))
-                menu.addAction(tr("snapshot.unpin" if snapshot.pinned else "snapshot.pin"),
-                               lambda _c=False, snapshot_id=sid, pinned=snapshot.pinned:
-                               self.set_pin(snapshot_id, not pinned))
-                more.setMenu(menu)
-                actions.addWidget(restore)
-                actions.addWidget(more)
+        if snapshot.pinned:
+            state_text += f" · {tr('versions.state.pinned')}"
+        stat = stats_by_snapshot.get(snapshot.id)
+        if stat and stat.get("base") and not (stat["added"] or stat["changed"] or stat["removed"]):
+            state_text += f" · {tr('versions.no_changes')}"
 
-            actions.addStretch()
-            self.versions_table.setCellWidget(row, 8, holder)
-            self.versions_table.setRowHeight(row, 48)
+        state_item = QTableWidgetItem(state_text)
+
+        if snapshot.state == "committed":
+            state_item.setForeground(QColor("#4fca8a"))
+        elif snapshot.state in {
+            "corrupted",
+            "needs_recovery",
+        }:
+            state_item.setForeground(QColor("#ef6974"))
+
+        self.versions_table.setItem(row, 6, state_item)
+
+        verification_key = (
+            f"versions.verify.{snapshot.verification_state}"
+        )
+        verification_text = (
+            tr(verification_key)
+            if verification_key
+            in TRANSLATIONS[Language.ENGLISH.value]
+            else snapshot.verification_state
+        )
+
+        verification_item = QTableWidgetItem(
+            verification_text
+        )
+        verification_item.setForeground(
+            QColor(
+                verification_colors.get(
+                    snapshot.verification_state,
+                    "#9aa8bc",
+                )
+            )
+        )
+        self.versions_table.setItem(
+            row,
+            7,
+            verification_item,
+        )
+
+        holder = QWidget()
+        actions = QHBoxLayout(holder)
+        actions.setContentsMargins(4, 4, 4, 4)
+        actions.setSpacing(6)
+
+        if snapshot.state == "committed":
+            sid = snapshot.id
+            restore = QPushButton(tr("snapshot.restore"))
+            restore.setToolTip(tr("snapshot.restore_tooltip"))
+            restore.setProperty("primary", True)
+            restore.setCursor(Qt.CursorShape.PointingHandCursor)
+            restore.setMinimumSize(self._px(110), self._px(32))
+            restore.clicked.connect(
+                lambda _checked=False, snapshot_id=sid: self.restore_in_place(snapshot_id))
+            more = QPushButton(tr("versions.row_more"))
+            more.setProperty("role", "ghost")
+            more.setCursor(Qt.CursorShape.PointingHandCursor)
+            more.setMinimumSize(self._px(110), self._px(32))
+            menu = QMenu(more)
+            menu.addAction(
+                tr("snapshot.restore_copy"),
+                lambda _c=False, snapshot_id=sid: self.queue_restore(snapshot_id))
+            menu.setToolTipsVisible(True)
+            restore_to = QPushButton(tr("snapshot.restore_to"))
+            restore_to.setToolTip(tr("snapshot.restore_to_tooltip"))
+            restore_to.setProperty("role", "ghost")
+            restore_to.setCursor(Qt.CursorShape.PointingHandCursor)
+            restore_to.setMinimumSize(self._px(110), self._px(32))
+            restore_to.clicked.connect(
+                lambda _checked=False, snapshot_id=sid: self.restore_to_directory(snapshot_id))
+            if snapshot.source_kind == SourceKind.FOLDER.value:
+                menu.addAction(tr("snapshot.restore_selected"),
+                               lambda _c=False, snapshot_id=sid: self.restore_selected_files(snapshot_id))
+            menu.addSeparator()
+            menu.addAction(tr("recovery.test_button"), lambda _c=False, snapshot_id=sid: self.queue_test_restore19(snapshot_id))
+            menu.addAction(tr("snapshot.verify"), lambda _c=False, snapshot_id=sid: self.queue_verify(snapshot_id))
+            menu.addAction(tr("snapshot.unpin" if snapshot.pinned else "snapshot.pin"),
+                           lambda _c=False, snapshot_id=sid, pinned=snapshot.pinned:
+                           self.set_pin(snapshot_id, not pinned))
+            more.setMenu(menu)
+            actions.addWidget(restore)
+            actions.addWidget(restore_to)
+            actions.addWidget(more)
+
+        actions.addStretch()
+        self.versions_table.setCellWidget(row, 8, holder)
+        self.versions_table.setRowHeight(row, self._px(48))
+
 
     def selected_snapshot_ids(self) -> list[str]:
         selected: list[str] = []
@@ -15780,15 +18116,35 @@ class MainWindow(QMainWindow):
             self.queue_delete(ids)
 
     def show_progress(self, title: str, path: str = "", cancellable: bool = True) -> None:
+        if self.controller.pending_count() > 0:
+            # The command just issued is waiting in the queue behind the running one.
+            self.show_toast(
+                self.controller.i18n.tr("queue.added", count=self.controller.pending_count()), "info", 3500)
+            self.update_queue_status()
+            return
         self.progress_title.setText(title)
         self.progress_path.setText(path)
         self.cancel_button.setVisible(cancellable)
         self.progress_bar.setRange(0, 0)
+        self._schedule_progress()
+        self.overview_action19.setEnabled(False)
+        self.tile_backup19.setEnabled(False)
+
+    def _schedule_progress(self) -> None:
+        """Quick operations never flash the dimming overlay: it appears only if the work lasts longer than a moment."""
+        if self.progress_frame is None or not self.progress_frame.isHidden():
+            return
+        self._progress_pending = True
+        if not self._progress_delay_timer.isActive():
+            self._progress_delay_timer.start()
+
+    def _reveal_progress(self) -> None:
+        if not self._progress_pending or self.progress_frame is None:
+            return
+        self._progress_pending = False
         self._place_progress19()
         self.progress_frame.show()
         self.progress_frame.raise_()
-        self.overview_action19.setEnabled(False)
-        self.tile_backup19.setEnabled(False)
 
     def on_progress(self, event: ProgressEvent) -> None:
         if (
@@ -15797,10 +18153,19 @@ class MainWindow(QMainWindow):
         ):
             return
 
+        if self.progress_frame is not None and self.progress_frame.isHidden():
+            self._schedule_progress()
         language = self.controller.i18n.language
         if self.controller._shutdown_requested:
             self.progress_path.setText(localized_progress_path(event.current_path, language))
             self.cancel_button.hide()
+            return
+
+        batch = self._verify_batch_for(event.operation_id)
+        if batch is not None:
+            self._show_batch_progress(batch)
+            self.progress_path.setText(localized_progress_path(event.current_path, language))
+            self.cancel_button.setVisible(True)
             return
 
         self.progress_title.setText(localized_progress_title(event.title, language))
@@ -15832,35 +18197,45 @@ class MainWindow(QMainWindow):
         if self.controller._shutdown_requested:
             return
 
-        self.progress_frame.hide()
-        self.sync_versions19()
+        batch = self._verify_batch_for(result.operation_id)
+        batch_continues = batch is not None and batch["done"] + 1 < batch["total"]
+        if not batch_continues:
+            self._progress_pending = False
+            self._progress_delay_timer.stop()
+            self.progress_frame.hide()
+            self.sync_versions19()
         is_automatic = result.trigger_reason in {
             TriggerReason.EVENT.value,
             TriggerReason.SCHEDULE.value,
             TriggerReason.STARTUP_CATCHUP.value,
         }
 
-        if not is_automatic:
+        if not is_automatic and not self._handle_verify_batch(result):
             tr = self.controller.i18n.tr
             message = self.controller.i18n.operation_message(result)
+            data = result.result_data or {}
 
-            if result.success and (result.result_data or {}).get("leftovers"):
+            if result.success and data.get("leftovers"):
                 self._show_plan_delete_leftovers(result)
+            elif result.success and result.result_code == "RESTORE_REPLACE_SUCCEEDED":
+                self.show_restore_result(result)
+            elif result.success and result.result_code == "BACKUP_CREATED" and data.get("unchanged"):
+                self.show_toast(tr("notice.no_changes_version"), "success", 6000)
             elif result.success:
-                QMessageBox.information(
-                    self,
-                    tr("dialog.done"),
-                    message,
-                )
+                self.show_toast(message, "success", 5000)
             else:
-                QMessageBox.warning(
-                    self,
-                    tr("dialog.operation_failed"),
-                    message + "\n\n" + tr(
-                        "dialog.error_code",
-                        code=result.error_code or "UNKNOWN",
-                    ),
+                self.show_toast(
+                    message + "\n" + tr("dialog.error_code", code=result.error_code or "UNKNOWN"),
+                    "error",
+                    0,
                 )
+            try:
+                self.statusBar().showMessage(message, 8000)
+            except Exception:
+                logging.debug("Status bar message skipped", exc_info=True)
+
+        if batch_continues:
+            self._show_batch_progress(batch)
 
         if (
             result.success
@@ -15870,14 +18245,629 @@ class MainWindow(QMainWindow):
             self.clear_detail()
             self.stack.setCurrentWidget(self.empty_view)
 
-        if is_automatic:
+        if batch_continues:
+            self._schedule_batch_refresh()
+        elif is_automatic:
             self.request_refresh()
         else:
-            # Explicit user commands keep their immediate UI contract.
             self.refresh()
 
         if self.tray_runtime is not None:
             self.tray_runtime.refresh()
+
+    @staticmethod
+    def _size_with_delta(snapshots: list[SnapshotInfo], row: int) -> str:
+        size = snapshots[row].stored_size_bytes
+        text = fmt_size(size)
+        if row + 1 < len(snapshots):
+            delta = size - snapshots[row + 1].stored_size_bytes
+            if delta:
+                text += f"  ({'+' if delta > 0 else '−'}{fmt_size(abs(delta))})"
+        return text
+
+    def show_toast(
+        self,
+        text: str,
+        kind: str = "info",
+        timeout_ms: int = 5000,
+        action_text: str = "",
+        action: Callable[[], None] | None = None,
+    ) -> None:
+        """A message that never blocks the window. timeout_ms=0 keeps it until the user clicks it."""
+        toasts = self.__dict__.setdefault("_toasts", [])
+        toast = Toast(self, text, kind, timeout_ms, action_text, action, on_close=self._toast_closed)
+        toasts.append(toast)
+        while len(toasts) > 4:
+            toasts[0].dismiss()
+        self._place_toasts()
+        toast.show()
+        toast.raise_()
+
+    def _toast_closed(self, toast: "Toast") -> None:
+        toasts = self.__dict__.setdefault("_toasts", [])
+        if toast in toasts:
+            toasts.remove(toast)
+        self._place_toasts()
+
+    def _place_toasts(self) -> None:
+        toasts = self.__dict__.get("_toasts") or []
+        margin = 16
+        y = self.height() - margin - 24
+        for toast in reversed(toasts):
+            y -= toast.height()
+            toast.move(max(0, self.width() - toast.width() - margin), max(0, y))
+            toast.raise_()
+            y -= 8
+
+    def update_queue_status(self) -> None:
+        try:
+            count = self.controller.pending_count()
+            bar = self.statusBar()
+            if self.controller.active_operation_id and count:
+                bar.showMessage(self.controller.i18n.tr("queue.status", count=count))
+            else:
+                bar.clearMessage()
+        except Exception:
+            logging.debug("Queue status skipped", exc_info=True)
+
+    def restore_in_place(self, snapshot_id: str) -> None:
+        """Main restore: the version becomes the current file or folder; the old content is kept, labelled."""
+        tr = self.controller.i18n.tr
+        try:
+            self.controller.queue_replace_original_file(snapshot_id)
+            self.show_progress(tr("progress.restore"))
+        except AppError as exc:
+            self.show_toast(self.controller.i18n.error_message(exc), "error", 0)
+
+    def show_restore_result(self, result: OperationResult) -> None:
+        tr = self.controller.i18n.tr
+        data = result.result_data or {}
+        source = str(data.get("source_path", ""))
+        archive = str(data.get("archive_path", ""))
+        archive_folder = str(data.get("archive_folder", ""))
+        version = data.get("sequence_no", "?")
+        date = fmt_time(data.get("created_at_utc_ms"))
+        if data.get("replaced"):
+            text = tr(
+                "restore.result.replaced_folder" if data.get("kind") == "folder" else "restore.result.replaced_file",
+                path=source, version=version, date=date, archive=archive,
+            )
+        else:
+            text = tr("restore.result.placed", path=source, version=version, date=date)
+        if data.get("leftover"):
+            text += "\n\n" + tr("restore.result.leftover", path=str(data["leftover"]))
+
+        def open_path(path: str) -> None:
+            if path:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+        try:
+            hidden = self.controller.repo.get_bool_setting(SETTING_HIDE_RESTORE_RESULT, False)
+        except AppError:
+            hidden = False
+        if hidden:
+            short = (
+                tr("restore.result.short", version=version, archive=archive)
+                if data.get("replaced") else tr("operation.restore_succeeded")
+            )
+            self.show_toast(
+                short, "success", 8000,
+                tr("restore.result.open_folder") if archive_folder else "",
+                (lambda: open_path(archive_folder)) if archive_folder else None,
+            )
+            return
+
+        dialog = QDialog(self, Qt.WindowType.Popup)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setMinimumWidth(520)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+        title = QLabel(tr("restore.result.title"))
+        title.setProperty("role", "title")
+        layout.addWidget(title)
+        body = QLabel(text)
+        body.setWordWrap(True)
+        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(body)
+        check = QCheckBox(tr("restore.result.hide"))
+        check.toggled.connect(
+            lambda on: _save_setting_quietly(self.controller.repo, SETTING_HIDE_RESTORE_RESULT, bool(on)))
+        layout.addWidget(check)
+        buttons = QHBoxLayout()
+        if archive_folder:
+            open_button = QPushButton(tr("restore.result.open_folder"))
+            open_button.clicked.connect(lambda _c=False: open_path(archive_folder))
+            buttons.addWidget(open_button)
+        if source:
+            item_button = QPushButton(tr("restore.result.show_item"))
+            item_button.clicked.connect(lambda _c=False: open_path(str(Path(source).parent)))
+            buttons.addWidget(item_button)
+        buttons.addStretch()
+        close_button = QPushButton(tr("common.close"))
+        close_button.setProperty("primary", True)
+        close_button.clicked.connect(dialog.close)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
+        self._restore_result_dialog = dialog
+        dialog.adjustSize()
+        center = self.mapToGlobal(self.rect().center())
+        dialog.move(center.x() - dialog.width() // 2, center.y() - dialog.height() // 2)
+        dialog.show()
+
+    # ---- zoom of the right-hand part ----------------------------------------------------------
+    def _px(self, value: int) -> int:
+        """A pixel size of the right-hand part at the current zoom."""
+        return max(1, round(value * self._zoom / 100))
+
+    def _build_zoom_controls(self) -> None:
+        """The "- 100% +" box in the bottom-right corner: always fully visible, never scaled with the page."""
+        box = QFrame()
+        box.setObjectName("zoomBox")
+        box.setStyleSheet(
+            "QFrame#zoomBox { background: #181e28; border: 1px solid #3a475e; border-radius: 8px; }"
+            "QFrame#zoomBox QPushButton { background: #2a3548; border: 1px solid #3a475e; border-radius: 6px;"
+            " padding: 0px; margin: 0px; color: #edf2f8; font-size: 14px; font-weight: 600; }"
+            "QFrame#zoomBox QPushButton:hover { background: #354157; border-color: #4a5873; }"
+            "QFrame#zoomBox QPushButton:disabled { background: #1a202c; border-color: #2d3748; color: #6b7c96; }"
+        )
+        layout = QHBoxLayout(box)
+        layout.setContentsMargins(4, 3, 4, 3)
+        layout.setSpacing(4)
+        self._zoom_out_button = QPushButton("\u2212")
+        self._zoom_reset_button = QPushButton()
+        self._zoom_in_button = QPushButton("+")
+        for button, width in ((self._zoom_out_button, 32), (self._zoom_reset_button, 64), (self._zoom_in_button, 32)):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setFixedSize(width, 26)
+            layout.addWidget(button)
+        self._zoom_out_button.clicked.connect(lambda _c=False: self.zoom_by(-1))
+        self._zoom_in_button.clicked.connect(lambda _c=False: self.zoom_by(1))
+        self._zoom_reset_button.clicked.connect(lambda _c=False: self.set_zoom(ZOOM_DEFAULT))
+        self._zoom_box = box
+        bar = self.statusBar()
+        bar.setSizeGripEnabled(False)
+        bar.setMinimumHeight(40)
+        bar.setStyleSheet("QStatusBar::item { border: none; }")
+        bar.addPermanentWidget(box)
+        self._update_zoom_controls()
+
+    def _update_zoom_controls(self) -> None:
+        button = getattr(self, "_zoom_reset_button", None)
+        if button is None:
+            return
+        tr = self.controller.i18n.tr
+        button.setText(f"{self._zoom}%")
+        button.setToolTip(tr("zoom.reset"))
+        self._zoom_out_button.setToolTip(tr("zoom.out"))
+        self._zoom_in_button.setToolTip(tr("zoom.in"))
+        self._zoom_out_button.setEnabled(self._zoom > ZOOM_MIN)
+        self._zoom_in_button.setEnabled(self._zoom < ZOOM_MAX)
+
+    def _apply_zoom_style(self) -> None:
+        """Only the page that is on screen is styled; the other pages get it when they are shown."""
+        self.stack.currentChanged.connect(self._on_stack_page_changed)
+        self._apply_zoom_to_page(self.stack.currentWidget())
+        self._update_zoom_controls()
+
+    def _on_stack_page_changed(self, index: int) -> None:
+        self._apply_zoom_to_page(self.stack.widget(index))
+
+    def _apply_zoom_to_page(self, widget: QWidget | None) -> None:
+        if widget is None or widget.property("zoomApplied") == self._zoom:
+            return
+        sheet = "" if self._zoom == ZOOM_DEFAULT else zoom_stylesheet(APP_QSS, self._zoom / 100)
+        if widget.styleSheet() != sheet:
+            widget.setStyleSheet(sheet)
+        widget.setProperty("zoomApplied", self._zoom)
+
+    def zoom_by(self, steps: int) -> None:
+        self.set_zoom(self._zoom + steps * ZOOM_STEP)
+
+    def set_zoom(self, percent: int) -> None:
+        """The number and the buttons answer at once; the heavy work runs once, shortly after the last click."""
+        percent = min(max(int(percent), ZOOM_MIN), ZOOM_MAX)
+        if percent == self._zoom:
+            return
+        self._zoom = percent
+        self._update_zoom_controls()
+        self._zoom_timer.start()
+
+    def flush_zoom(self) -> None:
+        """Applies a pending zoom change right now."""
+        self._zoom_timer.stop()
+        self._apply_zoom_now()
+
+    def _apply_zoom_now(self) -> None:
+        self._zoom_timer.stop()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.setUpdatesEnabled(False)
+        try:
+            _save_setting_quietly(self.controller.repo, SETTING_UI_ZOOM, self._zoom)
+            self._apply_zoom_to_page(self.stack.currentWidget())
+            self._resize_plan_page()
+        finally:
+            self.setUpdatesEnabled(True)
+            QApplication.restoreOverrideCursor()
+
+    def _resize_plan_page(self) -> None:
+        """Sizes that are not part of the style sheet change in place: nothing is rebuilt."""
+        page = self._plan_page
+        if not page:
+            return
+        for name in ("size_chart", "changes_chart"):
+            chart = page.get(name)
+            if chart is not None:
+                chart.setFixedHeight(self._px(110))
+        table = page.get("table")
+        if table is not None:
+            table.verticalHeader().setDefaultSectionSize(self._px(48))
+            for row in range(table.rowCount()):
+                table.setRowHeight(row, self._px(48))
+                holder = table.cellWidget(row, 8)
+                if holder is not None:
+                    for button in holder.findChildren(QPushButton):
+                        button.setMinimumSize(self._px(110), self._px(32))
+            table.setMinimumHeight(self._px(min(560, max(250, 40 + 48 * table.rowCount()))))
+        for button in page.get("action_buttons", []):
+            button.setMinimumHeight(self._px(40))
+        action_font = f"font-size:{self._px(14)}px;font-weight:600;padding:{self._px(8)}px {self._px(20)}px;"
+        for button in page.get("styled_buttons", []):
+            button.setStyleSheet(action_font)
+
+    # ---- a batch of checks ("Verify all"): one overlay, one counter, throttled table updates ----
+    def _verify_batch_for(self, operation_id: str | None) -> dict[str, Any] | None:
+        batch = self._verify_batch
+        return batch if batch and operation_id in batch["ids"] else None
+
+    def _show_batch_progress(self, batch: dict[str, Any]) -> None:
+        tr = self.controller.i18n.tr
+        self.progress_title.setText(tr("verify.progress", done=batch["done"], total=batch["total"]))
+        self.progress_bar.setRange(0, max(1, batch["total"]))
+        self.progress_bar.setValue(batch["done"])
+
+    def _schedule_batch_refresh(self) -> None:
+        if not self._batch_refresh_timer.isActive():
+            self._batch_refresh_timer.start()
+
+    def _flush_batch_refresh(self) -> None:
+        if self._ui_refresh_allowed():
+            self.refresh(request_health_refresh=False)
+
+    # ---- the plan page is built once and then only updated -------------------------------------
+    @staticmethod
+    def _metric_html(caption: str, value: str) -> str:
+        from html import escape
+
+        return f"<span style='color:#9aa8bc'>{escape(caption)}</span>" + (f"  <b>{escape(value)}</b>" if value else "")
+
+    @staticmethod
+    def _set_label(label: QLabel, text: str) -> None:
+        if label.text() != text:
+            label.setText(text)
+
+    @staticmethod
+    def _show_if(widget: QWidget, visible: bool) -> None:
+        if widget.isHidden() == visible:
+            widget.setVisible(visible)
+
+    def _plan_page_values(self, plan: PlanDetails, health: PlanHealth, committed: list[SnapshotInfo]) -> dict[str, Any]:
+        """Everything the page shows that can change; used both to build the page and to update it."""
+        tr = self.controller.i18n.tr
+        mode = tr("plan.mode.direct" if plan.storage_mode == StorageMode.DIRECT.value else "plan.mode.zip")
+        keep_text = (
+            tr("plan.keep", count=plan.keep_last_n)
+            if plan.retention_mode == RETENTION_MODE_COUNT
+            else tr("plan.retention_time", daily=plan.retention_daily,
+                    weekly=plan.retention_weekly, monthly=plan.retention_monthly)
+        )
+        free = self.controller.cached_storage_free_bytes(plan.id)
+        auto = [
+            self.automation_summary_text(plan),
+            self.pending_automation_text(plan),
+            tr("plan.last_auto", time=fmt_time(plan.last_auto_backup_at_utc_ms)),
+        ]
+        total_size = fmt_size(sum(item.stored_size_bytes for item in committed))
+        summary = tr("chart.summary", count=len(committed), size=total_size)
+        stats = self._stats_rows(plan.id)
+        if stats and stats[-1].get("base"):
+            latest = stats[-1]
+            summary += tr("chart.summary_changes", added=latest["added"], changed=latest["changed"],
+                          removed=latest["removed"])
+        return {
+            "title": plan.display_name,
+            "badge": (health.state, tr(f"health.state.{health.state}")),
+            "health_detail": (
+                self.controller.i18n.health_detail(health.state)
+                if health.state != HealthState.PROTECTED.value else ""
+            ),
+            "paths": f"{plan.source_path}  \u2192  {plan.storage_path}",
+            "paths_tip": tr("plan.source", path=plan.source_path) + "\n" + tr("plan.storage", path=plan.storage_path),
+            "auto": auto,
+            "technical": tr("plan.mode", mode=mode) + "\n" + keep_text,
+            "metrics": [
+                (tr("metric.last_version"), fmt_time(health.last_snapshot_at_utc_ms)),
+                (tr("metric.total", count=len(committed)), ""),
+                (tr("metric.size"), total_size),
+                (tr("metric.free"),
+                 fmt_size(free or 0) if health.storage_available else tr("metric.unavailable")),
+            ],
+            "chart_summary": summary,
+            "has_versions": bool(committed),
+            # Sampled once: the background health check can change these while the page is being built, and the
+            # widgets and the page key must come from the same sample.
+            "confirm_required": bool(self.controller.source_confirmation_required(plan.id)),
+            "recovery_button": bool(
+                self.controller.repo.needs_recovery_for_plan(plan.id)
+                and self.controller.repo.plan_deletion_job(plan.id) is None
+            ),
+        }
+
+    def _plan_page_key(self, plan: PlanDetails, health: PlanHealth, values: dict[str, Any]) -> tuple:
+        """What decides which widgets exist. While it stays the same, the page is updated, not rebuilt."""
+        return (
+            plan.id, self.controller.i18n.language,
+            values["confirm_required"],
+            values["has_versions"],
+            values["recovery_button"],
+        )
+
+    def _ensure_stats(self, plan_id: str, committed: list[SnapshotInfo]) -> None:
+        if committed and not self._stats_current(plan_id, committed[0].id):
+            requested = self.__dict__.setdefault("_stats_requested", {})
+            if requested.get(plan_id) != committed[0].id:
+                requested[plan_id] = committed[0].id
+                self.request_version_stats([plan_id])
+
+    @staticmethod
+    def _chart_points(committed: list[SnapshotInfo]) -> list[tuple[int, int, int, int]]:
+        return [
+            (item.sequence_no, item.created_at_utc_ms, item.stored_size_bytes, item.file_count)
+            for item in reversed(committed[:30])
+        ]
+
+    def _update_plan_page(self, plan_id: str) -> bool:
+        """Brings the open plan page up to date without rebuilding it. False: it has to be built from scratch."""
+        page = self._plan_page
+        if not page or page["plan_id"] != plan_id or self.controller._shutdown_requested:
+            return False
+        try:
+            plan = self.controller.repo.plan_details(plan_id)
+            committed = self.controller.repo.available_snapshots(plan_id)
+        except AppError:
+            return False
+        health = self.controller.cached_plan_health(plan_id)
+        values = self._plan_page_values(plan, health, committed)
+        if self._plan_page_key(plan, health, values) != page["key"]:
+            return False
+        self.stack.setCurrentWidget(self.detail_scroll)
+        self.set_nav19("data")
+        self._set_label(page["title"], values["title"])
+        if values["badge"] != page["badge_value"]:
+            page["badge"].set_state(*values["badge"])
+            page["badge_value"] = values["badge"]
+        self._set_label(page["health_detail"], values["health_detail"])
+        self._show_if(page["health_detail"], bool(values["health_detail"]))
+        self._set_label(page["paths"], values["paths"])
+        if page["paths"].toolTip() != values["paths_tip"]:
+            page["paths"].setToolTip(values["paths_tip"])
+        for label, text in zip(page["auto"], values["auto"]):
+            self._set_label(label, text)
+            self._show_if(label, bool(text))
+        self._set_label(page["technical"], values["technical"])
+        for chip, (caption, value) in zip(page["metrics"], values["metrics"]):
+            html = self._metric_html(caption, value)
+            if chip.text() != html:
+                chip.setText(html)
+        if committed and page.get("section") is not None:
+            stats = self._stats_rows(plan_id)
+            page["section"].set_summary(values["chart_summary"])
+            page["size_chart"].set_points(self._chart_points(committed))
+            page["changes_chart"].set_rows(stats or [], loading=stats is None)
+            self._ensure_stats(plan_id, committed)
+        if QApplication.activePopupWidget() is None:
+            self.sync_version_rows(plan_id, committed)
+            self._versions_sig19 = self.versions_signature19(plan_id, committed)
+        return True
+
+    def verify_all(self, plan_id: str) -> None:
+        tr = self.controller.i18n.tr
+        snapshots = self.controller.repo.available_snapshots(plan_id)
+        if not snapshots:
+            self.show_toast(tr("dialog.no_version_detail"), "warning", 6000)
+            return
+        ids: set[str] = set()
+        try:
+            for index, snapshot in enumerate(snapshots):
+                ids.add(self.controller.queue_verify(snapshot.id))
+                if index == 0:
+                    self.show_progress(tr("progress.verify"))
+        except AppError as exc:
+            self.show_toast(self.controller.i18n.error_message(exc), "error", 0)
+        if ids:
+            self._verify_batch = {"ids": ids, "total": len(ids), "done": 0, "failed": 0, "cancelled": 0}
+            self._show_batch_progress(self._verify_batch)
+
+    def _handle_verify_batch(self, result: OperationResult) -> bool:
+        batch = self._verify_batch_for(result.operation_id)
+        if batch is None:
+            return False
+        tr = self.controller.i18n.tr
+        batch["done"] += 1
+        if result.error_code == "OPERATION_CANCELLED":
+            batch["cancelled"] += 1
+        elif not result.success:
+            batch["failed"] += 1
+        if batch["done"] >= batch["total"]:
+            self._verify_batch = None
+            if batch["cancelled"] and not batch["failed"]:
+                self.show_toast(tr("operation.cancelled"), "info", 5000)
+            else:
+                ok = batch["failed"] == 0
+                self.show_toast(
+                    tr("verify.batch_done", total=batch["total"], failed=batch["failed"]),
+                    "success" if ok else "warning",
+                    8000 if ok else 0,
+                )
+        return True
+
+    @staticmethod
+    def _files_with_changes(snapshot: SnapshotInfo, stat: dict[str, Any] | None) -> str:
+        text = str(snapshot.file_count)
+        if stat and stat.get("base"):
+            parts = [f"+{stat['added']}" if stat["added"] else "", f"~{stat['changed']}" if stat["changed"] else "",
+                     f"−{stat['removed']}" if stat["removed"] else ""]
+            joined = " ".join(part for part in parts if part)
+            if joined:
+                text += f"  ({joined})"
+        return text
+
+    def _stats_rows(self, plan_id: str) -> list[dict[str, Any]] | None:
+        return self.__dict__.setdefault("_stats_cache", {}).get(plan_id)
+
+    def _stats_current(self, plan_id: str, latest_snapshot_id: str) -> bool:
+        rows = self._stats_rows(plan_id)
+        return bool(rows) and rows[-1].get("snapshot_id") == latest_snapshot_id
+
+    def request_version_stats(self, plan_ids: list[str] | None = None, attempt: int = 0) -> None:
+        """Ask the worker to count what changed between versions; the answer arrives in _stats_loaded."""
+        try:
+            self._stats_operation_id = self.controller.queue_version_stats(plan_ids)
+        except AppError as exc:
+            if exc.code == "OPERATION_ALREADY_RUNNING" and attempt < 6:
+                QTimer.singleShot(1500, lambda: self.request_version_stats(plan_ids, attempt + 1))
+
+    def _stats_loaded(self, result: OperationResult) -> None:
+        if result.operation_id != getattr(self, "_stats_operation_id", None):
+            return
+        self._stats_operation_id = None
+        data = result.result_data or {}
+        plans = data.get("plans")
+        if not result.success or not isinstance(plans, dict) or self.controller._shutdown_requested:
+            return
+        self.__dict__.setdefault("_stats_cache", {}).update(plans)
+        current = self.stack.currentWidget()
+        if current is self.my_data_scroll:
+            self.build_my_data19(force=False)
+        elif current is self.detail_scroll and self.current_plan_id in plans and self._ui_refresh_allowed():
+            self.show_plan_detail(self.current_plan_id)
+
+    def _stats_signature(self, plan_id: str) -> tuple:
+        rows = self._stats_rows(plan_id)
+        return (None, "") if rows is None else (len(rows), repr(rows[-1]) if rows else "")
+
+    def build_my_data19(self, force: bool = True) -> None:
+        """The "My data" page: every protected dataset, its size, versions and latest changes."""
+        tr = self.controller.i18n.tr
+        repo = self.controller.repo
+        summaries = repo.plan_summaries(False)
+        if not summaries:
+            self.stack.setCurrentWidget(self.empty_view)
+            return
+        rows: list[tuple[PlanSummary, list[SnapshotInfo], int]] = []
+        total_versions = total_stored = last_time = 0
+        for summary in summaries:
+            snapshots = repo.available_snapshots(summary.id)
+            stored = sum(item.stored_size_bytes for item in snapshots)
+            rows.append((summary, snapshots, stored))
+            total_versions += len(snapshots)
+            total_stored += stored
+            if snapshots:
+                last_time = max(last_time, int(snapshots[0].created_at_utc_ms or 0))
+        signature = tuple(
+            (
+                summary.id, summary.display_name, summary.state, self.controller.cached_plan_health(summary.id).state,
+                len(snapshots), snapshots[0].id if snapshots else "", stored, self._stats_signature(summary.id),
+            )
+            for summary, snapshots, stored in rows
+        )
+        if not force and signature == getattr(self, "_my_data_signature", None):
+            return
+        self._my_data_signature = signature
+        layout = self.my_data_layout
+        clear_layout_recursively(layout)
+        title = QLabel(tr("mydata.title"))
+        title.setProperty("role", "title")
+        layout.addWidget(title)
+
+        chips = QHBoxLayout()
+        for text in (
+            tr("mydata.plans_count", count=len(summaries)),
+            tr("mydata.versions_count", count=total_versions),
+            tr("mydata.stored_total", size=fmt_size(total_stored)),
+            tr("mydata.last_version", time=fmt_time(last_time or None)),
+        ):
+            chips.addWidget(QLabel(text))
+        chips.addStretch()
+        layout.addLayout(chips)
+
+        sizes_box = QFrame()
+        sizes_box.setProperty("role", "surface")
+        sizes_layout = QVBoxLayout(sizes_box)
+        sizes_layout.setContentsMargins(12, 8, 12, 8)
+        sizes_title = QLabel(tr("mydata.sizes_title"))
+        sizes_title.setProperty("role", "subtitle")
+        sizes_layout.addWidget(sizes_title)
+        sizes_layout.addWidget(PlanSizesChart([(summary.display_name, stored) for summary, _s, stored in rows]))
+        layout.addWidget(sizes_box)
+
+        missing: list[str] = []
+        for summary, snapshots, stored in rows:
+            card = QFrame()
+            card.setProperty("role", "surface")
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(12, 10, 12, 10)
+            card_layout.setSpacing(4)
+            head = QHBoxLayout()
+            name = QLabel(summary.display_name)
+            name.setProperty("role", "subtitle")
+            head.addWidget(name)
+            head.addStretch()
+            health = self.controller.cached_plan_health(summary.id)
+            head.addWidget(StatusBadge(health.state, tr(f"health.state.{health.state}")))
+            card_layout.addLayout(head)
+            paths = QLabel(f"{summary.source_path}  →  {summary.storage_path}")
+            paths.setProperty("role", "muted")
+            paths.setWordWrap(True)
+            card_layout.addWidget(paths)
+            line = tr(
+                "mydata.plan_line",
+                versions=len(snapshots),
+                size=fmt_size(stored),
+                last=fmt_time(snapshots[0].created_at_utc_ms) if snapshots else "—",
+            )
+            stats = self._stats_rows(summary.id)
+            if snapshots and not self._stats_current(summary.id, snapshots[0].id):
+                missing.append(summary.id)
+            if stats:
+                latest = stats[-1]
+                if latest.get("base") and not (latest["added"] or latest["changed"] or latest["removed"]):
+                    line += "\n" + tr("mydata.no_changes_latest")
+                else:
+                    line += "\n" + tr(
+                        "mydata.changes_latest",
+                        added=latest["added"], changed=latest["changed"], removed=latest["removed"],
+                    )
+            elif snapshots:
+                line += "\n" + tr("mydata.counting")
+            summary_label = QLabel(line)
+            summary_label.setWordWrap(True)
+            card_layout.addWidget(summary_label)
+            buttons = QHBoxLayout()
+            buttons.addWidget(self.make_button(
+                tr("mydata.open"), lambda sid=summary.id: self.select_plan_by_id(sid), primary=True))
+            buttons.addWidget(self.make_button(
+                tr("home.backup_now"), lambda sid=summary.id: self.queue_backup(sid), role="ghost"))
+            buttons.addStretch()
+            card_layout.addLayout(buttons)
+            layout.addWidget(card)
+
+        signature = tuple((summary.id, snaps[0].id if snaps else "") for summary, snaps, _stored in rows)
+        requested = self.__dict__.setdefault("_stats_requested", {})
+        if missing and requested.get("__all__") != signature:
+            requested["__all__"] = signature
+            self.request_version_stats(missing)
 
     def start_recovery(self, plan_id: str) -> None:
         if self.controller.repo.plan_deletion_job(plan_id):
@@ -15899,39 +18889,14 @@ class MainWindow(QMainWindow):
                 self.controller.i18n.error_message(exc),
             )
 
-    def queue_backup(self, plan_id: str, force: bool = False, _attempt: int = 0) -> None:
+    def queue_backup(self, plan_id: str, force: bool = True) -> None:
+        """A click always creates a version; if nothing changed the user is only told so afterwards."""
         tr = self.controller.i18n.tr
         try:
             self.controller.queue_backup(plan_id, force)
             self.show_progress(tr("progress.backup"))
         except AppError as exc:
-            if exc.code == "OPERATION_ALREADY_RUNNING" and self._defer_backup_request(plan_id, force, _attempt):
-                return
-            QMessageBox.warning(
-                self,
-                tr("dialog.cannot_start_backup"),
-                self.controller.i18n.error_message(exc),
-            )
-
-    def _defer_backup_request(self, plan_id: str, force: bool, attempt: int) -> bool:
-        """A short background query (health, version list) may still be running right after a plan was created.
-        Wait for it quietly instead of showing "another operation is running". True when the request was handled."""
-        controller = self.controller
-        active = controller.active_operation_id
-        if not active or getattr(controller, "_shutdown_requested", False):
-            return False
-        if active not in getattr(controller, "_background_queries", {}):
-            try:
-                if controller.repo.operation_plan_id(active) == plan_id:
-                    self.show_progress(controller.i18n.tr("progress.backup"))
-                    return True
-            except AppError:
-                pass
-            return False
-        if attempt >= BACKUP_DEFER_MAX_ATTEMPTS:
-            return False
-        QTimer.singleShot(BACKUP_DEFER_DELAY_MS, lambda: self.queue_backup(plan_id, force, attempt + 1))
-        return True
+            self.show_toast(self.controller.i18n.error_message(exc), "error", 0)
 
     def queue_verify(self, snapshot_id: str) -> None:
         tr = self.controller.i18n.tr
@@ -15939,23 +18904,7 @@ class MainWindow(QMainWindow):
             self.controller.queue_verify(snapshot_id)
             self.show_progress(tr("progress.verify"))
         except AppError as exc:
-            QMessageBox.warning(
-                self,
-                tr("dialog.cannot_verify"),
-                self.controller.i18n.error_message(exc),
-            )
-
-    def verify_latest(self, plan_id: str) -> None:
-        snapshots = self.controller.repo.available_snapshots(plan_id)
-        if not snapshots:
-            tr = self.controller.i18n.tr
-            QMessageBox.information(
-                self,
-                tr("dialog.no_version"),
-                tr("dialog.no_version_detail"),
-            )
-            return
-        self.queue_verify(snapshots[0].id)
+            self.show_toast(self.controller.i18n.error_message(exc), "error", 0)
 
     def queue_restore(self, snapshot_id: str) -> None:
         tr = self.controller.i18n.tr
@@ -15963,71 +18912,7 @@ class MainWindow(QMainWindow):
             self.controller.queue_restore(snapshot_id)
             self.show_progress(tr("progress.restore"))
         except AppError as exc:
-            QMessageBox.warning(
-                self,
-                tr("dialog.cannot_restore"),
-                self.controller.i18n.error_message(exc),
-            )
-
-    def replace_original_file(self, snapshot_id: str) -> None:
-        tr = self.controller.i18n.tr
-
-        try:
-            snapshot = self.controller.repo.snapshot(snapshot_id)
-            if snapshot.state != "committed":
-                raise AppError(
-                    "SNAPSHOT_NOT_COMMITTED",
-                    "The version is unavailable.",
-                )
-            if snapshot.source_kind != SourceKind.FILE.value:
-                raise AppError(
-                    "RESTORE_REPLACE_INVALID",
-                    "Replacing a folder is not supported.",
-                )
-
-            source = Path(snapshot.source_path)
-            if not source.is_file() or source.is_symlink():
-                raise AppError(
-                    "RESTORE_REPLACE_INVALID",
-                    "The original file is missing or unavailable.",
-                )
-        except AppError as exc:
-            QMessageBox.warning(
-                self,
-                tr("dialog.cannot_restore"),
-                self.controller.i18n.error_message(exc),
-            )
-            return
-
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle(tr("replace_file.title"))
-        box.setText(
-            tr("replace_file.question", path=str(source))
-        )
-        box.setStandardButtons(QMessageBox.StandardButton.Cancel)
-        cancel_button = box.button(QMessageBox.StandardButton.Cancel)
-        if cancel_button is not None:
-            cancel_button.setText(tr("common.cancel"))
-        confirm = box.addButton(
-            tr("replace_file.confirm"),
-            QMessageBox.ButtonRole.DestructiveRole,
-        )
-        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
-        box.exec()
-
-        if box.clickedButton() is not confirm:
-            return
-
-        try:
-            self.controller.queue_replace_original_file(snapshot_id)
-            self.show_progress(tr("progress.restore"))
-        except AppError as exc:
-            QMessageBox.warning(
-                self,
-                tr("dialog.cannot_restore"),
-                self.controller.i18n.error_message(exc),
-            )
+            self.show_toast(self.controller.i18n.error_message(exc), "error", 0)
 
     def suggested_restore_folder(self, snapshot_id: str) -> str:
         """Folder offered for restoring: the last used one, else <Documents>\\AmviBackUp restored."""
@@ -16512,6 +19397,14 @@ class MainWindow(QMainWindow):
         return tile
 
     def refresh_overview_sets19(self) -> None:
+        signature = tuple(
+            (item.id, item.display_name, self.controller.cached_plan_health(item.id).state,
+             item.last_snapshot_at_utc_ms, self.controller.i18n.language)
+            for item in self.controller.repo.plan_summaries(False)
+        )
+        if signature == self._overview_sets_sig and self.overview_sets19.count():
+            return
+        self._overview_sets_sig = signature
         clear_layout_recursively(self.overview_sets19)
         tr = self.controller.i18n.tr
         repo = self.controller.repo
@@ -16598,12 +19491,11 @@ class MainWindow(QMainWindow):
         self.set_nav19("overview")
 
     def show_my_data19(self) -> None:
-        if not self.current_plan_id:
-            summaries = self.controller.repo.plan_summaries(False)
-            if not summaries:
-                self.show_overview19(); return
-            self.current_plan_id = summaries[0].id
-        self.show_plan_detail(self.current_plan_id)
+        if not self.controller.repo.plan_summaries(False):
+            self.show_overview19(); return
+        self.current_plan_id = None
+        self.build_my_data19()
+        self.stack.setCurrentWidget(self.my_data_scroll)
         self.set_nav19("data")
 
     def _protected_plan_for_path(self, path: Path) -> str | None:
@@ -16651,7 +19543,17 @@ class MainWindow(QMainWindow):
             self._open_protection_for_path(path)
 
     def guided_setup19(self):
-        self.new_plan()
+        dialog = ProtectionWizard19(self.controller, self)
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            created, first = dialog.created_plan_id, dialog.start_first_backup
+        finally:
+            dialog.deleteLater()
+        self.refresh()
+        if accepted and created:
+            self.select_plan_by_id(created)
+            if first:
+                self.queue_backup(created)
 
     def show_recovery_center19(self):
         from PySide6.QtWidgets import QMenu
@@ -17040,6 +19942,32 @@ class MainWindow(QMainWindow):
         if self.maybe_show_first_support():
             return
         self.maybe_show_welcome_help()
+        self.maybe_show_first_run_wizard()
+
+    def maybe_show_first_run_wizard(self) -> bool:
+        """Offer the setup wizard once, when the program has no plans yet."""
+        if not self.isVisible() or QApplication.activeModalWidget() is not None:
+            return False
+        repo = self.controller.repo
+        try:
+            if repo.get_bool_setting(SETTING_FIRST_RUN_WIZARD_SHOWN, False):
+                return False
+            repo.set_setting(SETTING_FIRST_RUN_WIZARD_SHOWN, True)
+            if repo.plan_summaries(False):
+                return False
+        except AppError:
+            return False
+        QTimer.singleShot(300, self._run_first_run_wizard)
+        return True
+
+    def _run_first_run_wizard(self) -> None:
+        """Delayed start of the setup wizard; does nothing when the window is hidden or the database is gone."""
+        if not self.isVisible() or QApplication.activeModalWidget() is not None:
+            return
+        try:
+            self.guided_setup19()
+        except AppError as exc:
+            logging.warning("The first-run wizard was not shown: %s", exc.code)
 
     def maybe_show_welcome_help(self) -> None:
         try:
@@ -17071,6 +19999,14 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def cancel_active(self) -> None:
+        batch = self._verify_batch
+        if batch:
+            # "Cancel" during "Verify all" stops the whole batch, not only the check that is running now.
+            dropped = set(self.controller.drop_pending(batch["ids"]))
+            batch["ids"] -= dropped
+            batch["total"] -= len(dropped)
+            if not batch["ids"]:
+                self._verify_batch = None
         self.controller.cancel_active()
 
     def _shutdown_ready(self) -> None:
@@ -17154,6 +20090,7 @@ class MainWindow(QMainWindow):
 
 class AppController(QObject):
     request_execute = Signal(object)
+    queue_changed = Signal()
     operation_progress = Signal(object)
     operation_finished = Signal(object)
     shutdown_finished = Signal()
@@ -17188,6 +20125,7 @@ class AppController(QObject):
             self.storage,
             self.health_service,
         )
+        self.stats_service = ChangeStatsService(self.repo, self.verifier)
         self.restore_service = RestoreService(
             self.repo,
             self.verifier,
@@ -17215,6 +20153,8 @@ class AppController(QObject):
             self.health_service,
             self.auto_coordinator,
         )
+        self.change_tracker = ChangeTracker()
+        self.polling_watcher.tracker = self.change_tracker
         self.schedule_coordinator = ScheduleCoordinator(
             self.repo,
             self.auto_coordinator,
@@ -17249,6 +20189,8 @@ class AppController(QObject):
         self._background_queries: dict[
             str, tuple[str, str | None]
         ] = {}
+        # Manual commands that arrived while another operation was running (run in order, automatically).
+        self._pending_commands: list[dict[str, Any]] = []
         self._snapshot_files_cache: tuple[
             str, str, tuple[str, ...]
         ] | None = None
@@ -17383,10 +20325,14 @@ class AppController(QObject):
         )
 
         self._automation_runtime_running = True
+        self.change_tracker.enabled = True
         self._automation_runtime_tick()
         self.automation_runtime_timer.start()
 
     def stop_automation_runtime(self) -> None:
+        tracker = getattr(self, "change_tracker", None)
+        if tracker is not None:
+            tracker.shutdown()
         self._automation_runtime_running = False
         self._runtime_tick_pending = False
         self._runtime_tick_draining = False
@@ -17496,6 +20442,7 @@ class AppController(QObject):
         # There is deliberately no probe_source(), probe_storage(),
         # evaluate() or other file checks here.
         issues = self.repo.list_active_issues(plan_id)
+        kept: str | None = None  # last worker verdict that may stay on screen (set only in the last branch)
 
         if self.repo.plan_deletion_job(plan_id):
             state = HealthState.ERROR.value
@@ -17530,11 +20477,19 @@ class AppController(QObject):
             state = HealthState.UNPROTECTED.value
 
         else:
-            # Until the worker confirms the source/storage state,
-            # we do not claim to the user that protection is definitely
-            # active. After the worker refresh the state is replaced
-            # with the actual result.
-            state = HealthState.ATTENTION.value
+            # Before the worker has ever confirmed the source and storage we do not claim that protection
+            # is active. Once it has, an expired or outdated cache entry keeps showing the last confirmed
+            # verdict while the worker renews it quietly: the indicator never flips to "attention" just
+            # because a minute has passed.
+            kept = (
+                cached.state
+                if cached is not None and cached.state in {
+                    HealthState.PROTECTED.value,
+                    HealthState.ATTENTION.value,
+                }
+                else None
+            )
+            state = kept or HealthState.ATTENTION.value
 
         return PlanHealth(
             plan_id=plan_id,
@@ -17543,8 +20498,8 @@ class AppController(QObject):
                 f"health.state.{state}"
             ),
             detail=self.i18n.health_detail(state),
-            source_available=None,
-            storage_available=None,
+            source_available=cached.source_available if kept else None,
+            storage_available=cached.storage_available if kept else None,
             committed_snapshot_count=plan.snapshot_count,
             last_snapshot_at_utc_ms=(
                 plan.last_snapshot_at_utc_ms
@@ -17581,6 +20536,13 @@ class AppController(QObject):
             }
             for issue in self.repo.list_active_issues(plan_id)
         )
+
+    def health_cache_is_stale(self) -> bool:
+        """True when at least one active plan has no fresh worker verdict (it is then renewed in the background)."""
+        for summary in self.repo.plan_summaries(False):
+            if self._valid_health_cache_meta(self.repo.plan_details(summary.id)) is None:
+                return True
+        return False
 
     def cached_storage_free_bytes(
         self,
@@ -18322,11 +21284,13 @@ class AppController(QObject):
             self.background_query_finished.emit(result)
             if query[0] == OperationType.REFRESH_HEALTH.value:
                 self.health_refresh_finished.emit(result)
+            self._start_next_pending()
             self._schedule_runtime_drain()
             self._schedule_health_refresh_drain()
             return
 
         self.operation_finished.emit(result)
+        self._start_next_pending()
         self._schedule_runtime_drain()
         self._schedule_health_refresh_drain()
 
@@ -18335,6 +21299,7 @@ class AppController(QObject):
             return
 
         self._shutdown_requested = True
+        self._pending_commands.clear()
         self._cancel_health_refresh_drain()
         self.stop_automation_runtime()
         self.cancel_active()
@@ -18714,6 +21679,7 @@ class AppController(QObject):
         policy: TriggerPolicy,
         retention_policy: RetentionPolicy | None = None,
         retention_preview_token: str | None = None,
+        rules_json: str | None = None,
     ) -> str:
         normalized_name = name.strip()
         if not normalized_name: raise AppError("PLAN_INVALID","Enter a plan name.")
@@ -18737,7 +21703,12 @@ class AppController(QObject):
             storage_mode,normalized_trigger,normalized_retention,retention_preview_token)
         if normalized_retention.mode == RETENTION_MODE_TIME and retention_preview_token:
             self.acknowledge_retention_clock(saved)
+        if rules_json is not None:
+            self.repo.set_plan_rules(saved, rules_json if source.kind == SourceKind.FOLDER else "")
         return saved
+
+    def set_plan_rules(self, plan_id: str, rules_json: str) -> None:
+        self.repo.set_plan_rules(plan_id, rules_json)
 
     def retention_change_preview(self, plan_id: str, policy: RetentionPolicy) -> RetentionPreview:
         return self.retention_service.preview(plan_id, self.repo.validate_retention_policy(policy))
@@ -18777,6 +21748,20 @@ class AppController(QObject):
                 return operation_id
 
         return self._queue(OperationType.CHECK_DATABASE)
+
+    def queue_version_stats(self, plan_ids: list[str] | None = None) -> str:
+        """Background count of what changed between versions (cached, never queued behind user commands)."""
+        if self._shutdown_requested or self._shutdown_completed:
+            raise AppError(
+                "APP_SHUTTING_DOWN",
+                "The application is shutting down.",
+            )
+        return self._queue(
+            OperationType.VERSION_STATS,
+            None,
+            None,
+            plan_ids=list(plan_ids) if plan_ids else None,
+        )
 
     def queue_snapshot_files(self, snapshot_id: str) -> str:
         if self._shutdown_requested or self._shutdown_completed:
@@ -18923,6 +21908,10 @@ class AppController(QObject):
             )
 
         if self.active_operation_id:
+            if self.worker is not None and self._may_wait(kind, trigger_reason):
+                return self._enqueue_pending(
+                    kind, plan_id, snapshot_id, trigger_reason, payload
+                )
             raise AppError(
                 "OPERATION_ALREADY_RUNNING",
                 "Another heavy operation is running now.",
@@ -18934,6 +21923,128 @@ class AppController(QObject):
                 "The background worker is disabled.",
             )
 
+        return self._dispatch(kind, plan_id, snapshot_id, trigger_reason, payload)
+
+    @staticmethod
+    def _may_wait(kind: OperationType, trigger_reason: TriggerReason) -> bool:
+        """Only user commands wait in the queue; background queries and automatic runs keep their own rules."""
+        return trigger_reason in {
+            TriggerReason.MANUAL,
+            TriggerReason.MANUAL_FORCE,
+        } and kind not in {
+            OperationType.CHECK_DATABASE,
+            OperationType.LIST_SNAPSHOT_FILES,
+            OperationType.RUNTIME_TICK,
+            OperationType.REFRESH_HEALTH,
+            OperationType.VERSION_STATS,
+        }
+
+    def pending_count(self) -> int:
+        return len(self._pending_commands)
+
+    def drop_pending(self, operation_ids: Any) -> list[str]:
+        """Removes waiting commands (they have not started yet); returns the ids that were removed."""
+        wanted = set(operation_ids)
+        dropped = [item["operation_id"] for item in self._pending_commands if item["operation_id"] in wanted]
+        if dropped:
+            self._pending_commands = [
+                item for item in self._pending_commands if item["operation_id"] not in wanted
+            ]
+            self.queue_changed.emit()
+        return dropped
+
+    def _enqueue_pending(
+        self,
+        kind: OperationType,
+        plan_id: str | None,
+        snapshot_id: str | None,
+        trigger_reason: TriggerReason,
+        payload: dict[str, Any],
+    ) -> str:
+        if kind in {OperationType.BACKUP, OperationType.VERIFY}:
+            for item in self._pending_commands:
+                if (
+                    item["kind"] == kind
+                    and item["plan_id"] == plan_id
+                    and item["snapshot_id"] == snapshot_id
+                    and bool(item["payload"].get("force")) == bool(payload.get("force"))
+                ):
+                    return item["operation_id"]
+        operation_id = str(uuid.uuid4())
+        self._pending_commands.append({
+            "operation_id": operation_id,
+            "kind": kind,
+            "plan_id": plan_id,
+            "snapshot_id": snapshot_id,
+            "trigger_reason": trigger_reason,
+            "payload": dict(payload),
+        })
+        self.queue_changed.emit()
+        return operation_id
+
+    def cancel_pending(self) -> int:
+        count = len(self._pending_commands)
+        self._pending_commands.clear()
+        if count:
+            self.queue_changed.emit()
+        return count
+
+    def _start_next_pending(self) -> None:
+        if (
+            self._shutdown_requested
+            or self._shutdown_completed
+            or self.active_operation_id
+            or self.worker is None
+        ):
+            return
+        while self._pending_commands:
+            item = self._pending_commands.pop(0)
+            if item["plan_id"]:
+                try:
+                    self.repo.plan_details(item["plan_id"])
+                except AppError as exc:
+                    # The plan was deleted while the command waited: report it, do not try to run it.
+                    self.operation_finished.emit(
+                        OperationResult(
+                            item["operation_id"], False, exc.user_message, exc.code,
+                            item["trigger_reason"].value, item["plan_id"],
+                        )
+                    )
+                    continue
+            try:
+                self._dispatch(
+                    item["kind"],
+                    item["plan_id"],
+                    item["snapshot_id"],
+                    item["trigger_reason"],
+                    item["payload"],
+                    item["operation_id"],
+                )
+                return
+            except Exception as exc:
+                logging.exception("A queued operation could not be started")
+                code = exc.code if isinstance(exc, AppError) else "OPERATION_START_FAILED"
+                self.operation_finished.emit(
+                    OperationResult(
+                        item["operation_id"],
+                        False,
+                        "The queued operation could not be started.",
+                        code,
+                        item["trigger_reason"].value,
+                        item["plan_id"],
+                    )
+                )
+        self.queue_changed.emit()
+
+    def _dispatch(
+        self,
+        kind: OperationType,
+        plan_id: str | None,
+        snapshot_id: str | None,
+        trigger_reason: TriggerReason,
+        payload: dict[str, Any],
+        operation_id: str | None = None,
+    ) -> str:
         operation_id = self.repo.create_operation(
             kind,
             plan_id,
@@ -18942,6 +22053,7 @@ class AppController(QObject):
                 **payload,
                 "trigger_reason": trigger_reason.value,
             },
+            operation_id,
         )
 
         token = threading.Event()
@@ -18953,6 +22065,7 @@ class AppController(QObject):
             OperationType.LIST_SNAPSHOT_FILES,
             OperationType.RUNTIME_TICK,
             OperationType.REFRESH_HEALTH,
+            OperationType.VERSION_STATS,
         }:
             self._background_queries[operation_id] = (
                 kind.value,
@@ -18970,6 +22083,7 @@ class AppController(QObject):
                 "_cancel_event": token,
             }
         )
+        self.queue_changed.emit()
         return operation_id
 
     def confirm_source_identity(self, plan_id: str) -> None:
@@ -19173,21 +22287,21 @@ class AppController(QObject):
                 "SNAPSHOT_NOT_COMMITTED",
                 "A file can be replaced only from an available version.",
             )
-        if snapshot.source_kind != SourceKind.FILE.value:
-            raise AppError(
-                "RESTORE_REPLACE_INVALID",
-                "Replacing a folder is not supported for this version.",
-            )
-
         source = Path(snapshot.source_path)
+        is_folder = snapshot.source_kind == SourceKind.FOLDER.value
         if (
             not source.is_absolute()
             or source.is_symlink()
-            or not source.is_file()
+            or (source.exists() and (source.is_file() if is_folder else not source.is_file()))
         ):
             raise AppError(
                 "RESTORE_REPLACE_INVALID",
-                "The original file is missing or unavailable.",
+                "The original item is not a regular file or folder.",
+            )
+        if not source.parent.is_dir():
+            raise AppError(
+                "RESTORE_SOURCE_PARENT_MISSING",
+                "The folder next to the original no longer exists.",
             )
 
         return self._queue(

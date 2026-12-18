@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+build/
+dist/
+installer/build/
+installer/dist/
+installer/output/
+release_package/
+test_reports/
+workspace/
+*.bak
+*.bak-*
+*.sqlite3
+patch_*.py
+amvibackup_2[0-9]_*.py

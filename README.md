@@ -1,92 +1,90 @@
 # AmviBackUp
 
-Local backups. File versions. Flexible restore.
+Local backups. File versions. Flexible restore. [Русская версия](README.ru.md)
 
-AmviBackUp is a free, open-source Windows application that keeps versioned copies of your files and folders and helps you restore earlier versions.
+AmviBackUp is a free Windows desktop application for backing up files and folders with version history. Create versions manually, when files change or on a schedule. Save copies as regular folders or ZIP archives, verify saved versions using SHA-256, and restore whole versions or selected files.
 
-## Download for Windows
+## Download
 
-# [Download AmviBackUp for Windows (.exe)](https://github.com/AmviSoft/AmviBackUp/releases/download/v22.0-beta/AmviBackUp-Setup-22.0-beta.exe)
+**[Download AmviBackUp 1.0 for Windows](https://github.com/AmviSoft/AmviBackUp/releases/latest)** - open the page and take **AmviBackUp-Setup-1.0.exe** from the *Assets* list.
 
-Windows 10/11, 64-bit · Version 22.0-beta · Free · MIT License
+- Simplest: download **AmviBackUp-Setup-1.0.exe**, double-click it and follow the wizard.
+- Prefer an archive? **AmviBackUp-1.0-Windows.zip** has the installer in its root, plus a hash check and short instructions.
+- Do **not** download "Source code (zip / tar.gz)" if you only want to use the program.
+- Windows 10 / 11, x64. Installation for the current user; no administrator rights. Python is not needed.
+- Interface: English, Russian, Chinese, Hindi, Spanish, French, Arabic.
 
-[Release notes and SHA-256 checksums](https://github.com/AmviSoft/AmviBackUp/releases/tag/v22.0-beta)
+## The author needs your help
 
-You do not need Python or a GitHub account to use the installer.
+AmviBackUp is free and open source (MIT) and works exactly the same without any donation. I am Maxim Dubkov (AmviMax), the author, and I am in a difficult financial situation right now. Caring for my ill dog is a personal expense, and voluntary support helps with his treatment and day-to-day needs. If the program is useful to you, please consider helping with any amount. Donations are optional and do not unlock features. This is personal support for the author, not a charity or a paid service.
 
-This is a beta release. Keep an additional copy of important data.
+<details>
+<summary><b>How to help: addresses, rules, contacts</b></summary>
 
-## Install
+| Asset | Network | Address |
+|---|---|---|
+| Tether (USDT) | TRON (TRC-20) | `TV28nSwhfjQvj64YoyVoDJvArguYaJJGbM` |
+| TRON (TRX) | TRON | `TV28nSwhfjQvj64YoyVoDJvArguYaJJGbM` |
+| Bitcoin (BTC) | Bitcoin | `bc1qyjulp8v79l3axhvfvr6ns4z7t26t73m5csm6au` |
+| Ethereum (ETH) | Ethereum | `0x2E3491CeD3B1409E0d0Bf8c54Fd61Cd067172AAb` |
 
-1. Click the download link above.
-2. Run `AmviBackUp-Setup-22.0-beta.exe`.
-3. Follow the installation instructions.
-4. Open AmviBackUp, choose a file or folder to protect, and select a separate location for your backups.
+Send USDT **only through the TRON network (TRC-20)**, not ERC-20 or BEP-20. One TRON address receives both TRX and USDT.
+Send only the listed asset through the listed network, compare the beginning and the end of the address in your wallet, and remember that transfers are irreversible - a small test transfer is a good idea. The same addresses are in the program (Support window) and in the file `00_PLEASE_READ_author_needs_help.txt`.
 
-The green GitHub “Code” button downloads source code, not the Windows installer.
+Contacts: [amvimaxsoft@gmail.com](mailto:amvimaxsoft@gmail.com) - Telegram [@AmviMax](https://t.me/AmviMax).
 
-- Windows 10 / Windows 11, x64
-- Installation for the current user; administrator rights are not required
-- Python is not required to run the installed application
-- Interface: English, Russian, Chinese, Hindi, Spanish, French, Arabic
+Even if you cannot donate, a star on this repository and a word to friends who lose files help a lot.
+</details>
+
+## Quick start
+
+1. Run **AmviBackUp-Setup-1.0.exe**. Windows SmartScreen may warn that the installer is not signed: click *More info*, then *Run anyway* (see the security notice below).
+2. Start AmviBackUp and press *Create plan*: choose a file or a folder, a storage folder, and how often to copy.
+3. To get an old version back, open the plan, pick a version and press *Restore*. The current file is kept in a separate copy before it is replaced.
+
+**Updating from an earlier beta (19.x - 22.x):** just run the new installer over it. Plans, settings and history are kept; a copy of the database is saved before the update. Your backup copies in storage folders are never touched. Version numbers restarted from 1.0 with this release, so older betas look "newer" by number - the installer knows about it.
 
 ## Features
 
-- Manual, change-triggered and scheduled backups
+- Manual, change-triggered (with a size threshold) and scheduled backups
 - File and folder version history
 - Latest-N retention or calendar-based retention with a protected set of recent versions
 - Pinned versions protected from automatic cleanup
-- Regular-folder and ZIP storage modes
+- Regular-folder and ZIP storage modes; economy mode with hard links
 - SHA-256 verification of saved versions
 - Whole-version and selected-file restore
 - Restore to another folder or replace an original file while keeping its current content in a separate copy
 - Test restore and plan health information
 - Notification-area operation and optional startup with Windows
 
-## Beta limitations
+## Known limitations
 
-A locked or unreadable file can stop a folder backup. Symbolic links and junctions inside source folders are skipped. UNC network paths are not supported. Some Hindi installer system messages may appear in English.
-
-This is beta software. Keep an additional independent backup of important data.
+Symbolic links and junctions inside source folders are skipped. UNC network paths are not supported. Some Hindi installer system messages may appear in English. Keep an additional independent backup of important data.
 
 ## Security notice
 
-The installer is not digitally signed. Windows SmartScreen may show a warning.
-Use the official release page and compare the downloaded installer's SHA-256 with the value published there. A matching checksum confirms file integrity relative to that release; it is not an independent security certification.
-
-## Run from source
-
-Install Python and the dependencies listed in requirements.txt:
-
-    py -m pip install -r requirements.txt
-    py amvibackup_22_0.py
-
-## Tests
-
-    py amvibackup_22_0.py --self-test
-    py amvibackup_22_0_release_tests.py
-
-Tests require the project's support assets and installer source files to be present.
-
-## Build the Windows installer
-
-Install PyInstaller and Inno Setup 6.3 or newer. Python 3.13 was used for this release's Windows build.
-
-    py -m pip install pyinstaller
-    py installer\build_installer.py --app amvibackup_22_0.py
-
-Output: installer/output.
+The installer is not digitally signed, so Windows SmartScreen may show a warning. Download only from this repository's Releases page and compare the SHA-256 of the file with the value in the release description (or run `Check-Hash.bat` from the archive). A matching checksum confirms integrity relative to that release; it is not an independent security certification.
 
 ## Feedback
 
-Use this repository's Issues tab. Include the application version, Windows version and steps to reproduce. Review logs before posting them; they may contain personal file paths. Developer contacts are also available in the application's Support window.
+Use the Issues tab. Include the application version, the Windows version and the steps to reproduce. Review logs before posting them: they may contain personal file paths. Developer contacts are also in the Support window of the program.
 
-## Support the author
+## For developers
 
-Donations are optional and do not unlock features. Donation options are available in the application's Support window.
+Run from source (Python 3.13):
+
+    py -m pip install -r requirements.txt
+    py amvibackup_1_0.py
+
+Tests and the check of an installed program:
+
+    py amvibackup_1_0.py --self-test
+    py run_installed_checks.py
+
+Build the Windows installer (PyInstaller and Inno Setup 6.3+):
+
+    py prepare_github_release_1_0.py --clean
 
 ## License
 
-Copyright (c) 2026 Maxim Dubkov (AmviSoft).
-
-Source code: MIT License, see LICENSE. Separate terms apply to bundled project assets; see ASSETS_LICENSE.md. Third-party notices are in legal/THIRD_PARTY_NOTICES.txt.
+Copyright (c) 2026 Maxim Dubkov (AmviSoft). Source code: MIT License, see [LICENSE](LICENSE). Separate terms apply to bundled project assets, see [ASSETS_LICENSE.md](ASSETS_LICENSE.md). Third-party notices: [legal/THIRD_PARTY_NOTICES.txt](legal/THIRD_PARTY_NOTICES.txt).
