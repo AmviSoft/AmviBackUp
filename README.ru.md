@@ -1,5 +1,7 @@
 # AmviBackUp
 
+![Release](https://img.shields.io/github/v/release/AmviSoft/AmviBackUp?label=release) ![License](https://img.shields.io/github/license/AmviSoft/AmviBackUp) ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue) ![Downloads](https://img.shields.io/github/downloads/AmviSoft/AmviBackUp/total)
+
 Локальные резервные копии. Версии файлов. Гибкое восстановление. [English version](README.md)
 
 AmviBackUp - бесплатная программа для Windows: резервные копии файлов и папок с историей версий. Копии создаются вручную, при изменении файлов или по расписанию, хранятся в обычных папках или ZIP-архивах, проверяются по SHA-256. Можно восстановить версию целиком или только выбранные файлы.
@@ -13,6 +15,24 @@ AmviBackUp - бесплатная программа для Windows: резер�
 - **Не** скачивайте "Source code (zip / tar.gz)", если вам нужна только программа.
 - Windows 10 / 11, x64. Установка для текущего пользователя, права администратора не нужны. Python не требуется.
 - Интерфейс: английский, русский, китайский, хинди, испанский, французский, арабский.
+
+## Скриншоты
+
+![Главная: все планы и состояние защиты](docs/screenshots/en_01_overview.png)
+
+*Главная: все планы и состояние защиты*
+
+![Версии плана: восстановление, проверка, закрепление](docs/screenshots/en_02_plan_versions.png)
+
+*Версии плана: восстановление, проверка, закрепление*
+
+![Центр восстановления](docs/screenshots/en_04_restore.png)
+
+*Центр восстановления*
+
+![Пошаговое создание плана](docs/screenshots/en_05_new_plan.png)
+
+*Пошаговое создание плана*
 
 ## Автору нужна помощь
 
