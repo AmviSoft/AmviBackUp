@@ -1,5 +1,7 @@
 # AmviBackUp
 
+![Release](https://img.shields.io/github/v/release/AmviSoft/AmviBackUp?label=release) ![License](https://img.shields.io/github/license/AmviSoft/AmviBackUp) ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue) ![Downloads](https://img.shields.io/github/downloads/AmviSoft/AmviBackUp/total)
+
 Local backups. File versions. Flexible restore. [Русская версия](README.ru.md)
 
 AmviBackUp is a free Windows desktop application for backing up files and folders with version history. Create versions manually, when files change or on a schedule. Save copies as regular folders or ZIP archives, verify saved versions using SHA-256, and restore whole versions or selected files.
@@ -13,6 +15,24 @@ AmviBackUp is a free Windows desktop application for backing up files and folder
 - Do **not** download "Source code (zip / tar.gz)" if you only want to use the program.
 - Windows 10 / 11, x64. Installation for the current user; no administrator rights. Python is not needed.
 - Interface: English, Russian, Chinese, Hindi, Spanish, French, Arabic.
+
+## Screenshots
+
+![Home: all plans and their protection state](docs/screenshots/en_01_overview.png)
+
+*Home: all plans and their protection state*
+
+![Versions of a plan: restore, verify, pin](docs/screenshots/en_02_plan_versions.png)
+
+*Versions of a plan: restore, verify, pin*
+
+![Restore center](docs/screenshots/en_04_restore.png)
+
+*Restore center*
+
+![Guided setup of a new plan](docs/screenshots/en_05_new_plan.png)
+
+*Guided setup of a new plan*
 
 ## The author needs your help
 
